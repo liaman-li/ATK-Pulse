@@ -1946,6 +1946,7 @@ class V081EcosystemTests(unittest.TestCase):
         self.assertEqual(item['vid_pid'], '373B:108C')
         self.assertEqual(item['usage_page'], '0xFFB3')
         self.assertEqual(item['output_report_length'], 64)
+        self.assertIsNone(item['feature_report_length'])
         self.assertTrue(item['has_serial'])
         self.assertTrue(bool(item['path_hash']))
         self.assertNotIn('ATK-SECRET-SN', json.dumps(item))
@@ -1967,6 +1968,52 @@ class V081EcosystemTests(unittest.TestCase):
                 self.assertNotIn('user_secret_path', hid_txt)
                 self.assertNotIn('373B:11D9', snap_txt)
                 self.assertNotIn('atk_f1_v2_ultimate', snap_txt)
+
+    def test_diagnostic_zip_preserves_feature_report_lengths(self):
+        import zipfile
+        from exporter import collect_sanitized_ecosystem_hid_descriptors, export_redacted_diagnostic_zip
+
+        username = 'FeatureTestUser'
+        hostname = 'FeatureTestPC'
+        serial = 'FEATURE-PRIVATE-SERIAL'
+        private_path = r'D:\FeaturePrivate\trace.csv'
+        first_path = br'\\?\hid#vid_373b&pid_11d9#private_collection'
+        zero_path = b'fake-zero-feature'
+        raw = [
+            collection(first_path, interface_number=1, serial_number=serial,
+                       product_string=f'ATK {username} {hostname}', manufacturer_string=private_path),
+            collection(zero_path, interface_number=2, output_report_length=0),
+            collection(b'fake-known-io', interface_number=3,
+                       output_report_length=17, input_report_length=17),
+        ]
+        with patch.dict(os.environ, {'USERNAME': username, 'COMPUTERNAME': hostname}), \
+             patch('protocols.hid_transport.query_hid_report_lengths',
+                   side_effect=[(0, 65, 9), (0, 65, 0)]) as caps_probe, \
+             tempfile.TemporaryDirectory(dir=TEST_ROOT) as tmp:
+            descriptors = collect_sanitized_ecosystem_hid_descriptors(enumerate_fn=lambda: raw)
+            self.assertEqual([call.args for call in caps_probe.call_args_list], [(first_path,), (zero_path,)])
+            target = export_redacted_diagnostic_zip(
+                Path(tmp) / 'diagnostic.zip',
+                hid_descriptors=descriptors,
+                device_info={'serial_number': serial},
+                extra_notes=f'{username} {hostname} {private_path} {serial}',
+            )
+            with zipfile.ZipFile(target) as zf:
+                exported = json.loads(zf.read('hid_descriptors_sanitized.json'))
+                self.assertEqual(exported, descriptors)
+                self.assertEqual(json.loads(zf.read('manifest.json'))['hid_descriptor_count'], 3)
+                self.assertEqual([item['feature_report_length'] for item in exported], [9, 0, None])
+                self.assertEqual([item['input_report_length'] for item in exported], [65, 65, 17])
+                self.assertEqual([item['output_report_length'] for item in exported], [0, 0, 17])
+                self.assertEqual(exported[0]['vid_pid'], '373B:11D9')
+                self.assertEqual(exported[0]['usage_page'], '0xFF02')
+                self.assertTrue(exported[0]['has_serial'])
+                self.assertTrue(exported[0]['path_hash'])
+                for name in zf.namelist():
+                    contents = zf.read(name).decode('utf-8')
+                    for secret in (username, hostname, 'FeaturePrivate', serial, 'private_collection'):
+                        with self.subTest(member=name, secret=secret):
+                            self.assertNotIn(secret, contents)
 
     def test_v081_device_change_trailing_coalesce_and_bounded_replug_retry(self):
         from dashboard import Dashboard

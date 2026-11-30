@@ -240,14 +240,18 @@ def sanitize_hid_descriptors(raw_descriptors, *, caps_probe=None) -> list[dict]:
 
         out_len = d.get("output_report_length")
         in_len = d.get("input_report_length")
+        feature_len = d.get("feature_report_length")
         raw_path = d.get("path") or d.get("device_path")
+        # Reuse the existing Input/Output probe when it runs.
         if (out_len is None or in_len is None) and raw_path and caps_probe is not None:
             try:
-                c_out, c_in = caps_probe(raw_path)
+                c_out, c_in, *c_feature = caps_probe(raw_path)
                 if out_len is None:
                     out_len = c_out
                 if in_len is None:
                     in_len = c_in
+                if feature_len is None and c_feature:
+                    feature_len = c_feature[0]
             except Exception:
                 pass
 
@@ -269,6 +273,7 @@ def sanitize_hid_descriptors(raw_descriptors, *, caps_probe=None) -> list[dict]:
             "interface_number": d.get("interface_number"),
             "output_report_length": int(out_len) if out_len is not None else None,
             "input_report_length": int(in_len) if in_len is not None else None,
+            "feature_report_length": int(feature_len) if feature_len is not None else None,
             "product_string": sanitize_text(prod_raw),
             "manufacturer_string": sanitize_text(mfg_raw),
             "has_serial": has_serial,
@@ -290,8 +295,8 @@ def collect_sanitized_ecosystem_hid_descriptors(enumerate_fn=None, caps_probe=No
         return []
     if caps_probe is None:
         try:
-            from protocols.hid_transport import query_hid_caps
-            caps_probe = query_hid_caps
+            from protocols.hid_transport import query_hid_report_lengths
+            caps_probe = query_hid_report_lengths
         except Exception:
             caps_probe = None
     return sanitize_hid_descriptors(raw, caps_probe=caps_probe)

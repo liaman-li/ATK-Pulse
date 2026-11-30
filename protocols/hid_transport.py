@@ -58,10 +58,10 @@ def _is_real_windows_hid_path(path: bytes | str | None) -> bool:
 
 def query_hid_caps(path: bytes | str | None) -> tuple[int | None, int | None]:
     """Read output and input report lengths without device I/O."""
-    output, input_, _ = _query_hid_report_lengths(path)
+    output, input_, _ = query_hid_report_lengths(path)
     return output, input_
 
-def _query_hid_report_lengths(path: bytes | str | None) -> tuple[int | None, int | None, int | None]:
+def query_hid_report_lengths(path: bytes | str | None) -> tuple[int | None, int | None, int | None]:
     """Read output, input and feature lengths using a metadata-only handle."""
     if sys.platform != "win32" or not path:
         return None, None, None
@@ -133,7 +133,7 @@ def matches_hid_rule(
     if rule.feature_report_length is not None:
         feature_len = desc.get("feature_report_length")
         if feature_len is None:
-            _, _, feature_len = _query_hid_report_lengths(desc.get("path"))
+            _, _, feature_len = query_hid_report_lengths(desc.get("path"))
         if feature_len != rule.feature_report_length:
             return False
 
