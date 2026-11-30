@@ -51,7 +51,8 @@
 | --- | --- | --- |
 | `verified` | 实机验证协议 + 已标定 15 点电压 LUT | `ATK F1 V2 Ultimate (373B:11D9)` |
 | `protocol_known_uncalibrated` | 协议已知，显示固件原报 | 例如 ATK A9 Pro 和 ATK X1 星闪版 |
-| `catalog_only` / 待抓包 | 目录资料或待核实条目。可查询的设备与接口以注册表和已核实协议为准 | 详见[开发与验收要求](DEVELOPMENT_REQUIREMENTS.md#协议与电量) |
+| `catalog_only` | 型号验证等级。挂在已启用协议下的条目通过白名单与 HID 校验后，可发只读电量查询 | 详见[开发与验收要求](DEVELOPMENT_REQUIREMENTS.md#协议与电量) |
+| `pending_capture` | 待适配目录仅识别，零 HID 通信打开和零报文收发。轮询和诊断导出保留只读描述符枚举 | 可识别，电量待适配 |
 
 ---
 

@@ -37,6 +37,17 @@ class ReceiverEntry:
 
 
 @dataclass(frozen=True)
+class PendingDeviceEntry:
+    """VID:PID identity for a device awaiting battery protocol verification."""
+
+    vid_pid: str
+    brand: str
+    display_name: str
+    protocol_family: str
+    link_role: str
+
+
+@dataclass(frozen=True)
 class ModelEntry:
     """Catalog definition for an ATK / VXE / VGN mouse model."""
 

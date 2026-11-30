@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 import winreg
+from dataclasses import asdict
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -104,6 +105,9 @@ def vertical(*widgets, spacing=9, margins=(16, 14, 16, 14)):
     for w in widgets:
         lay.addWidget(w)
     return lay
+
+
+PENDING_CAPTURE_HINT = "可在偏好设置导出脱敏诊断 ZIP 提交反馈"
 
 
 def tiny_button(label: str, primary=False):
@@ -1427,14 +1431,15 @@ class Dashboard(QMainWindow):
             m = self.registry.get_model(b.selected_model_id)
             if m is not None:
                 self.active_lut_profile_id = m.lut_profile_id
-                self._apply_card_identity(
-                    brand=m.brand,
-                    model_name=m.display_name,
-                    vid_pid=b.vid_pid,
-                    protocol_family=m.protocol_family,
-                    tier=m.verification_tier,
-                    lut_id=m.lut_profile_id,
-                )
+                if (self.last_reading or {}).get("outcome") != "protocol_pending_capture":
+                    self._apply_card_identity(
+                        brand=m.brand,
+                        model_name=m.display_name,
+                        vid_pid=b.vid_pid,
+                        protocol_family=m.protocol_family,
+                        tier=m.verification_tier,
+                        lut_id=m.lut_profile_id,
+                    )
         self.refresh_history()
 
     def _apply_card_identity(
@@ -1483,6 +1488,8 @@ class Dashboard(QMainWindow):
             self.settings.setValue("card_custom_image", path)
 
     def _prompt_reselect_model(self):
+        if (self.last_reading or {}).get("outcome") == "protocol_pending_capture":
+            return
         ev = self._pending_collision_event or self.last_reading
         vid_pid = ev.get("vid_pid") if ev else None
         if not vid_pid:
@@ -1649,7 +1656,11 @@ class Dashboard(QMainWindow):
     def on_result(self, event):
         if self._closing:
             return
+        was_pending = (self.last_reading or {}).get("outcome") == "protocol_pending_capture"
         self.last_reading = event
+        outcome = event["outcome"]
+        is_pending = outcome == "protocol_pending_capture"
+        self.btn_reselect_model.setEnabled(not is_pending)
         checked_at = event["completed_at"].strftime("%H:%M:%S")
         matching_manual = event.get("manual") and event.get("request_id", event["query_id"]) == self.pending_query_id
         if matching_manual:
@@ -1667,14 +1678,13 @@ class Dashboard(QMainWindow):
             "device_busy": "其他协作进程正在查询",
             "device_asleep": "接收器在线，鼠标当前处于休眠或未应答",
             "model_confirmation_required": "请先确认鼠标型号",
-            "protocol_pending_capture": "已识别未核实协议槽位，待实机抓包后启用",
+            "protocol_pending_capture": "已识别，电量待适配",
             "open_error": "接口打开失败",
             "write_error": "发送失败",
             "short_write": "发送字节数异常",
             "read_error": "读取失败",
             "cancelled": "查询已取消",
         }
-        outcome = event["outcome"]
         if event["connected"]:
             self._replug_retries_remaining = 0
             self._replug_retry_idx = 0
@@ -1719,11 +1729,14 @@ class Dashboard(QMainWindow):
         # Bottom slim statusbar text
         save_tag = "存储失败" if warnings else ("已保存" if event.get("storage_attempted") else "未写入样本")
         query_tag = "自动轮询中" if event["connected"] else reasons.get(outcome, f"休眠/待命中 ({outcome})")
-        self.status_left.setText(f"● 充电状态 unknown · {query_tag} · {save_tag}")
+        if is_pending:
+            self.status_left.setText(f"● 电量待适配 · {PENDING_CAPTURE_HINT}")
+        else:
+            self.status_left.setText(f"● 充电状态 unknown · {query_tag} · {save_tag}")
         self.status_right.setText(STATUS_RIGHT_TEXT)
         self._sync_statusbar_tooltip()
 
-        last = event.get("last_success")
+        last = None if is_pending else event.get("last_success")
         is_disconnected_cached = (
             (not event["connected"])
             and (last is not None)
@@ -1735,7 +1748,8 @@ class Dashboard(QMainWindow):
             dev_uid = last.get("device_uid") or last.get("device_id") or self.active_device_uid or "__default__"
         else:
             dev_uid = event.get("device_uid") or event.get("device_id") or "__default__"
-        self.active_device_uid = dev_uid
+        if not is_pending:
+            self.active_device_uid = dev_uid
         binding_state = event.get("binding_state", "unknown")
         has_v07_fields = (
             ("lut_profile_id" in event)
@@ -1758,9 +1772,10 @@ class Dashboard(QMainWindow):
                 lut_pid = ATK_F1_V2_ULTIMATE_PROFILE.profile_id
         else:
             lut_pid = event.get("lut_profile_id") if has_v07_fields else ATK_F1_V2_ULTIMATE_PROFILE.profile_id
-        self.active_lut_profile_id = lut_pid
+        if not is_pending:
+            self.active_lut_profile_id = lut_pid
         self._update_collision_banner(event)
-        self._refresh_device_selector(event)
+        self._refresh_device_selector(None if is_pending else event)
 
         unreg = list(event.get("unregistered_ecosystem_vid_pids") or [])
         self._unregistered_ecosystem_vid_pids = unreg
@@ -1771,7 +1786,22 @@ class Dashboard(QMainWindow):
             and (event.get("vid_pid") is None)
         )
 
-        if is_unmatched_no_history:
+        if is_pending:
+            display_model = event["model_display_name"]
+            self._current_display_model = display_model
+            self._apply_card_identity(
+                brand=event["brand"],
+                model_name=display_model,
+                vid_pid=event["vid_pid"],
+                protocol_family=event["protocol_family"],
+                tier=event["verification_tier"],
+                lut_id=None,
+            )
+            self.profile_device_label.setText(f"{display_model} · 电量待适配\n{PENDING_CAPTURE_HINT}")
+            self.state_dot.setStyleSheet(f"color: {qss_rgba(PALETTE['coral_low'])}; font-size: 11px;")
+            self.state_chip.setText(f"{display_model} · 待适配")
+            self.state_chip.setToolTip(PENDING_CAPTURE_HINT)
+        elif is_unmatched_no_history:
             if unreg:
                 brand = "ATK 生态"
                 display_model = f"未收录 {unreg[0]} · 请导诊断包"
@@ -1871,7 +1901,14 @@ class Dashboard(QMainWindow):
             est = self._last_estimate
 
         display_pct = est.percent_est if (est is not None and est.percent_est is not None) else pct
-        if is_unmatched_no_history:
+        if is_pending:
+            self.main_pct_title.setText("电量待适配")
+            self.badge_est_type.setText("● 待适配")
+            self.badge_est_type.apply_kind("muted")
+            self.badge_low_extrap.hide()
+            self.main_pct_sub.setText(PENDING_CAPTURE_HINT)
+            self.main_pct_caption.setText("")
+        elif is_unmatched_no_history:
             self.main_pct_title.setText("未收录 ATK 生态设备" if unreg else "未检测到已适配设备")
             self.badge_est_type.setText("● 固件原报")
             self.badge_est_type.apply_kind("muted")
@@ -1941,7 +1978,9 @@ class Dashboard(QMainWindow):
             self.main_voltage_sub.setText("等待有效电压")
 
         # Update left-card V0.8 ring + 2x2 natural-language slots
-        if is_unmatched_no_history and unreg:
+        if is_pending:
+            ring_sub = "待适配"
+        elif is_unmatched_no_history and unreg:
             ring_sub = "未收录设备"
         elif est and est.extrapolated_low:
             ring_sub = "低段外推"
@@ -1967,7 +2006,10 @@ class Dashboard(QMainWindow):
         else:
             self.slot_link_val.setText("待确认")
 
-        if is_unmatched_no_history:
+        if is_pending:
+            self.slot_state_pill.setText("待适配")
+            self.slot_state_pill.apply_kind("muted")
+        elif is_unmatched_no_history:
             self.slot_state_pill.setText("未适配" if unreg else "未连接")
             self.slot_state_pill.apply_kind("coral" if unreg else "muted")
         elif not event["connected"]:
@@ -2010,9 +2052,13 @@ class Dashboard(QMainWindow):
                 self._history_dirty = True
             else:
                 self.refresh_history()
-        else:
-            if not self._hidden_to_tray:
-                self._update_home_chart_note()
+        elif is_pending != was_pending:
+            if self._hidden_to_tray:
+                self._history_dirty = True
+            else:
+                self.refresh_history()
+        elif not self._hidden_to_tray:
+            self._update_home_chart_note()
 
     def refresh(self):
         if self._closing:
@@ -2030,6 +2076,7 @@ class Dashboard(QMainWindow):
             self.status_left.setText("● 界面预览模式 · 未连接采集线程")
 
     def refresh_history(self):
+        is_pending = (self.last_reading or {}).get("outcome") == "protocol_pending_capture"
         dev_uid = self.active_device_uid
         if dev_uid and dev_uid not in ("__default__", "fake"):
             binding = self.binding_store.get(dev_uid)
@@ -2041,11 +2088,11 @@ class Dashboard(QMainWindow):
             all_rows = read_samples(None, device_uid=dev_uid, include_legacy_f1=include_legacy)
             lut_pid = self.active_lut_profile_id
         else:
-            all_rows = read_samples(None)
+            all_rows = [] if is_pending else read_samples(None)
             lut_pid = self.active_lut_profile_id
 
         enriched, replay_est = estimate_series(all_rows, lut_profile_id=lut_pid)
-        if enriched and self._last_estimated_qid is None and replay_est is not None:
+        if not is_pending and enriched and self._last_estimated_qid is None and replay_est is not None:
             last_row = enriched[-1]
             self.estimator = replay_est
             self._last_estimated_qid = last_row.get("query_id")
@@ -2057,7 +2104,8 @@ class Dashboard(QMainWindow):
                 fallback_used=last_row["fallback_used"],
             )
 
-        cycle = compute_cycle_metrics(enriched)
+        home_source = [] if is_pending else enriched
+        cycle = compute_cycle_metrics(home_source)
         self._last_cycle_metrics = cycle
         if cycle is not None:
             self.slot_cycle_val.setText(format_cycle_elapsed(cycle.elapsed_seconds))
@@ -2076,14 +2124,14 @@ class Dashboard(QMainWindow):
 
         home_period_data = self.home_period.currentData()
         if home_period_data == "cycle":
-            home_rows = cycle.cycle_rows if cycle is not None else enriched
+            home_rows = cycle.cycle_rows if cycle is not None else home_source
             effective_home_hours = (
                 max(24, int(cycle.elapsed_seconds // 3600) + 1)
                 if cycle is not None
                 else 24
             )
         else:
-            home_rows = _filter_hours(enriched, home_period_data)
+            home_rows = _filter_hours(home_source, home_period_data)
             effective_home_hours = home_period_data
 
         hist_period_hours = self.history_period.currentData()
@@ -2100,7 +2148,8 @@ class Dashboard(QMainWindow):
         home_mode_str = "percent" if self.home_mode.currentIndex() == 0 else "mv"
         hist_mode_str = "percent" if self.history_mode.currentIndex() == 0 else "mv"
         has_lut = lut_pid is not None
-        effective_show_fw_home = show_fw_home and has_lut
+        home_has_lut = has_lut and not is_pending
+        effective_show_fw_home = show_fw_home and home_has_lut
         effective_show_fw_hist = show_fw_hist and has_lut
 
         self.home_chart.set_data(
@@ -2111,7 +2160,7 @@ class Dashboard(QMainWindow):
             period_hours=effective_home_hours,
             sleep_gaps=home_gaps,
             gap_threshold_s=home_gap_s,
-            has_lut=has_lut,
+            has_lut=home_has_lut,
         )
         self.history_chart.set_data(
             hist_rows,
@@ -2173,6 +2222,9 @@ class Dashboard(QMainWindow):
     def _update_home_chart_note(self):
         if not hasattr(self, "home_chart_note"):
             return
+        if (self.last_reading or {}).get("outcome") == "protocol_pending_capture":
+            self.home_chart_note.setText("当前设备电量待适配")
+            return
         home_rows = getattr(self, "_last_home_rows", self.home_chart.rows) or []
         period_data = getattr(self, "_last_home_period", self.home_period.currentData())
         win_label = {
@@ -2197,13 +2249,17 @@ class Dashboard(QMainWindow):
             log.info("UI timer gap detected; invalidate old query and poll once")
             self.worker.resume()
         self._last_tick = now
-        event = self.last_reading
-        last = event.get("last_success") if event else None
+        event = self.last_reading or {}
+        is_pending = event.get("outcome") == "protocol_pending_capture"
+        last = None if is_pending else event.get("last_success")
         if not last:
             self.main_last.setText("暂无读数")
             if hasattr(self, "slot_updated_val"):
                 self.slot_updated_val.setText("暂无更新")
-            if self._unregistered_ecosystem_vid_pids:
+            if is_pending:
+                self.main_hint.setText(PENDING_CAPTURE_HINT)
+                tip = f"{APP_NAME} · {self._current_display_model} · 电量待适配"
+            elif self._unregistered_ecosystem_vid_pids:
                 tip = (
                     f"{APP_NAME} · 检测到未收录设备 "
                     f"{', '.join(self._unregistered_ecosystem_vid_pids)}（可导出离线诊断包反馈）"
@@ -2397,9 +2453,6 @@ class Dashboard(QMainWindow):
             QMessageBox.warning(self, "导出失败", str(exc))
 
     def export_diagnostic_zip_action(self):
-        dev_uid = self.active_device_uid
-        rows = read_samples(None, limit=2000, device_uid=dev_uid if dev_uid not in ("__default__", "fake") else None)
-        enriched, _ = estimate_series(rows, lut_profile_id=self.active_lut_profile_id)
         target, _ = QFileDialog.getSaveFileName(
             self,
             "导出脱敏诊断包 (ZIP)",
@@ -2409,21 +2462,41 @@ class Dashboard(QMainWindow):
         if not target:
             return
         ev = dict(self.last_reading or {})
+        hid_descs = collect_sanitized_ecosystem_hid_descriptors()
+        visible_vid_pids = {descriptor["vid_pid"] for descriptor in hid_descs}
+        pending_devices = self.registry.match_pending_devices(visible_vid_pids)
+        is_pending = ev.get("outcome") == "protocol_pending_capture"
+        has_pending = is_pending or bool(pending_devices)
+        dev_uid = self.active_device_uid
+        lut_pid = self.active_lut_profile_id
+        if has_pending:
+            # Keep the latest query's identity and samples together. A catalog
+            # match has no sample history of its own.
+            dev_uid = None
+            if not is_pending and ev.get("vid_pid") in visible_vid_pids:
+                dev_uid = ev.get("device_uid")
+            lut_pid = ev.get("lut_profile_id") if dev_uid else None
+        sample_uid = dev_uid if dev_uid not in ("__default__", "fake") else None
+        rows = [] if has_pending and not sample_uid else read_samples(None, limit=2000, device_uid=sample_uid)
+        enriched, _ = estimate_series(rows, lut_profile_id=lut_pid)
         has_matched_dev = bool(ev.get("vid_pid"))
+        device_uid = dev_uid
+        if not has_pending and dev_uid in (None, "__default__"):
+            device_uid = ev.get("device_uid")
         dev_info = {
-            "device_uid": self.active_device_uid if self.active_device_uid not in (None, "__default__") else (ev.get("device_uid") or None),
+            "device_uid": device_uid,
             "vid_pid": ev.get("vid_pid") or None,
             "model_id": ev.get("model_id") or None,
             "model_display_name": ev.get("model_display_name") or self._current_display_model,
             "protocol_family": ev.get("protocol_family") or None,
             "verification_tier": ev.get("verification_tier") or None,
-            "lut_profile_id": (self.active_lut_profile_id or "") if has_matched_dev else None,
+            "lut_profile_id": (lut_pid or "") if has_matched_dev else None,
             "binding_state": ev.get("binding_state") or "unknown",
             "outcome": ev.get("outcome") or "none",
             "receiver_visibility": ev.get("receiver_visibility") or "unknown",
             "unregistered_ecosystem_vid_pids": list(ev.get("unregistered_ecosystem_vid_pids") or self._unregistered_ecosystem_vid_pids),
+            "pending_devices": [asdict(device) for device in pending_devices],
         }
-        hid_descs = collect_sanitized_ecosystem_hid_descriptors()
         try:
             export_redacted_diagnostic_zip(
                 target,

@@ -40,13 +40,14 @@ def find_unregistered_ecosystem_vid_pids(all_devices: list[dict], registry: Devi
         if vid is None or pid is None:
             continue
         vid_i, pid_i = int(vid), int(pid)
-        if registry.get_receivers(vid_i, pid_i) or registry.is_excluded(vid_i, pid_i):
+        vid_pid = f"{vid_i:04X}:{pid_i:04X}"
+        if vid_pid in registry.pending_devices or registry.is_excluded(vid_i, pid_i) or registry.get_receivers(vid_i, pid_i):
             continue
         prod = str(d.get("product_string") or "").lower()
         mfg = str(d.get("manufacturer_string") or "").lower()
         text = f"{prod} {mfg}"
         if vid_i in ECOSYSTEM_VIDS or any(kw in text for kw in ECOSYSTEM_KEYWORDS):
-            found.add(f"{vid_i:04X}:{pid_i:04X}")
+            found.add(vid_pid)
     return sorted(found)
 
 
@@ -102,10 +103,10 @@ class TargetQuery:
         self._cid_mid_cache: dict[tuple[str, str], tuple[int, int]] = {}
 
     def _select_receiver_hit(self, devices: list[dict]):
-        """Select highest-priority whitelisted receiver present on the bus."""
+        """Return a query or confirmation target, plus a fallback for interface errors."""
         hits = self.transport.enumerate_whitelisted(self.registry.receiver_list(), devices=devices)
         if not hits:
-            return None
+            return None, None
         bindings = self.binding_store.load_all()
         first_ready = first_confirmation = None
         for hit in hits:
@@ -138,11 +139,11 @@ class TargetQuery:
                             and wired.candidate_model_ids == (binding.selected_model_id,)
                             and len(wired_matches) == 1
                         ):
-                            return wired_hit
-                return hit
+                            return wired_hit, None
+                return hit, None
             if first_ready is None:
                 first_ready = hit
-        return first_ready or first_confirmation or hits[0]
+        return first_ready or first_confirmation, hits[0]
 
     def __call__(self, query_id, mode, cancel):
         started = time.monotonic()
@@ -195,7 +196,31 @@ class TargetQuery:
                 return event
 
             all_devices = self.transport.enumerate_all()
-            hit = self._select_receiver_hit(all_devices)
+            hit, interface_fallback = self._select_receiver_hit(all_devices)
+            if hit is None:
+                # Catalog IDs are absent from the query whitelist. Here we use
+                # only the enumeration snapshot, before resolving a HID path.
+                pending_devices = self.registry.match_pending_devices(
+                    f"{d['vendor_id']:04X}:{d['product_id']:04X}"
+                    for d in all_devices
+                    if isinstance(d.get("vendor_id"), int) and isinstance(d.get("product_id"), int)
+                )
+                if pending_devices:
+                    pending = pending_devices[0]
+                    event.update(
+                        outcome="protocol_pending_capture",
+                        receiver_visibility="present",
+                        receiver=True,
+                        vid_pid=pending.vid_pid,
+                        brand=pending.brand,
+                        model_display_name=pending.display_name,
+                        name=pending.display_name,
+                        protocol_family=pending.protocol_family,
+                        link_mode=pending.link_role,
+                        binding_state="pending_protocol",
+                    )
+                    return event
+                hit = interface_fallback
             if hit is None:
                 event.update(
                     receiver_visibility="absent",

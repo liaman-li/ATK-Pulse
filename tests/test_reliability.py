@@ -12,7 +12,7 @@ import uuid
 from contextlib import nullcontext
 from datetime import datetime, timedelta
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -2203,6 +2203,250 @@ class V081EcosystemTests(unittest.TestCase):
             self.assertEqual(w_r1.badge_est_type.text(), '● 固件原报')
             self.assertEqual(w_r1.card_brand_label.text(), 'VXE')
             self.assertEqual(w_r1.card_model_label.text(), 'R1')
+
+
+class PendingCaptureTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(dir=TEST_ROOT)))
+        self.bindings = BindingStore(self.root / "bindings.json")
+        self.registry = DeviceRegistry.load()
+        self.hid_device = Mock()
+        self.factory = Mock(return_value=self.hid_device)
+        self.caps_probe = Mock(return_value=(None, None))
+
+    def make_query(self, devices):
+        transport = HidTransport(
+            enumerate_fn=lambda: devices,
+            device_factory=self.factory,
+            caps_probe=self.caps_probe,
+            write_delay_s=0,
+        )
+        return TargetQuery(
+            registry=self.registry,
+            transport=transport,
+            binding_store=self.bindings,
+            guard=lambda _: nullcontext(),
+            legacy_history_probe=lambda: False,
+        )
+
+    def run_query(self, devices):
+        return self.make_query(devices)("pending-test", "auto", threading.Event())
+
+    def pending_collection(self, vendor_id=0x391D, product_id=0x1A01, path=b"pending", **extra):
+        return dict(vendor_id=vendor_id, product_id=product_id, path=path, **extra)
+
+    def test_registry_rejects_every_pairwise_overlap(self):
+        registry_path = Path(__file__).resolve().parents[1] / "protocols" / "device_registry.json"
+        original = registry_path.read_text(encoding="utf-8")
+        self.assertEqual(len(self.registry.get_receivers(0x373B, 0x12AF)), 2)
+        path = self.root / "registry.json"
+        for first, second, conflict in (
+            ("receivers", "pending_devices", "373B:12AF"),
+            ("pending_devices", "excluded_vid_pids", "373B:2151"),
+            ("receivers", "excluded_vid_pids", "373B:112D"),
+        ):
+            with self.subTest(first=first, second=second):
+                candidate = json.loads(original)
+                if second == "pending_devices":
+                    # The secondary protocol entry alone must be covered.
+                    candidate["receivers"].pop(conflict)
+                    candidate[second][conflict.lower()] = candidate[second]["373B:1147"]
+                elif first == "pending_devices":
+                    candidate[first][conflict.lower()] = candidate[first]["373B:1147"]
+                else:
+                    candidate[second].append(conflict.lower())
+                path.write_text(json.dumps(candidate), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, f"overlap.*{conflict}"):
+                    DeviceRegistry.load(path)
+
+        candidate = json.loads(original)
+        candidate["receivers"]["373B:112D"]["pid"] = "0x1147"
+        path.write_text(json.dumps(candidate), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "key does not match USB IDs"):
+            DeviceRegistry.load(path)
+
+    def test_all_pending_ids_deduplicate_without_open_or_reports(self):
+        expected = {
+            "hechi_pending": ("373B:1147", "373B:1148", "373B:1196"),
+            "holtek_legacy_pending": ("373B:10D8", "373B:10EC", "373B:10F0", "373B:10F1"),
+            "vgn_dragonfly3": ("391D:1A01",),
+            "vgn_ryms": ("391D:1A04", "391D:1A08", "391D:1A13", "391D:1A25", "391D:1A2B", "391D:1A41"),
+        }
+        self.assertEqual(set(self.registry.pending_devices), {vp for ids in expected.values() for vp in ids})
+        for family, ids in expected.items():
+            for vid_pid in ids:
+                with self.subTest(vid_pid=vid_pid):
+                    vid, pid = (int(part, 16) for part in vid_pid.split(":"))
+                    devices = [
+                        self.pending_collection(vid, pid, b"collection-a", interface_number=1),
+                        self.pending_collection(vid, pid, b"collection-b", interface_number=2),
+                    ]
+                    pending = self.registry.match_pending_devices([vid_pid, vid_pid.lower()])
+                    self.assertEqual([entry.vid_pid for entry in pending], [vid_pid])
+                    result = self.run_query(devices)
+                    self.assertEqual(result["outcome"], "protocol_pending_capture")
+                    self.assertEqual(result["vid_pid"], vid_pid)
+                    self.assertEqual(result["protocol_family"], family)
+                    self.assertEqual(result["model_display_name"], pending[0].display_name)
+                    self.assertEqual(result["receiver_visibility"], "present")
+                    self.assertFalse(result["connected"])
+                    self.assertIsNone(result["device_uid"])
+                    self.assertIsNone(result["percent"])
+                    self.assertEqual(atk_query.find_unregistered_ecosystem_vid_pids(devices, self.registry), [])
+        self.caps_probe.assert_not_called()
+        self.factory.assert_not_called()
+        self.assertEqual(self.hid_device.mock_calls, [])
+
+    def test_four_route_priorities_keep_catalog_devices_out_of_io(self):
+        pending = self.pending_collection()
+        wireless = collection(b"a9-wireless", product_id=0x1178, usage_page=0xFF10,
+                              usage=1, interface_number=2, input_report_length=65, feature_report_length=9)
+        wired = dict(wireless, path=b"a9-wired", product_id=0x112D)
+        invalid = dict(wired, feature_report_length=8)
+
+        result = self.run_query([invalid])
+        self.assertEqual((result["outcome"], result["vid_pid"]), ("interface_not_found", "373B:112D"))
+        result = self.run_query([invalid, pending])
+        self.assertEqual((result["outcome"], result["vid_pid"]), ("protocol_pending_capture", "391D:1A01"))
+        result = self.run_query([pending, wireless, invalid])
+        self.assertEqual((result["outcome"], result["vid_pid"]), ("model_confirmation_required", "373B:1178"))
+        self.factory.assert_not_called()
+        self.assertEqual(self.hid_device.mock_calls, [])
+
+        response = [0x82] + [0] * 7 + [0xA9, 1] + [0] * 54
+        self.hid_device.read.side_effect = [[], response]
+        self.hid_device.send_feature_report.return_value = 9
+        result = self.run_query([pending, wireless, wired])
+        self.assertEqual((result["outcome"], result["vid_pid"], result["percent"]), ("success", "373B:112D", 41))
+        self.hid_device.open_path.assert_called_once_with(wired["path"])
+        self.hid_device.send_feature_report.assert_called_once()
+        self.hid_device.write.assert_not_called()
+
+    def test_pending_result_does_not_write_sample_csv(self):
+        sample_path = self.root / "battery_samples.v2.csv"
+        writer = Mock(wraps=store.write_sample)
+        recorded = []
+
+        def record(event):
+            recorded.append(event)
+            worker.request_stop()
+
+        worker = BatteryWorker(query=self.make_query([self.pending_collection()]),
+                               writer=writer, event_writer=record)
+        with patch.multiple(store, APP_DIR=self.root, SAMPLES_V2_PATH=sample_path):
+            worker.run()
+        self.assertEqual([item["outcome"] for item in recorded], ["protocol_pending_capture"])
+        self.assertFalse(recorded[0]["storage_attempted"])
+        writer.assert_not_called()
+        self.assertFalse(sample_path.exists())
+
+    def test_pending_ui_and_zip_keep_readings_with_their_device(self):
+        import zipfile
+        from dashboard import Dashboard, PENDING_CAPTURE_HINT
+
+        live_uid = "373b:112d:fixture-ready"
+        live_event = event("ready-event")
+        live_event.update(device_id=live_uid, device_uid=live_uid, vid_pid="373B:112D",
+                          model_id="atk_a9_pro", model_display_name="ATK A9 Pro",
+                          lut_profile_id=None, protocol_family="holtek_nano8k", link_mode="wired_usb")
+        live_event["last_success"] = dict(live_event)
+        row = dict(ts=live_event["at"], device_uid=live_uid, model_id="atk_a9_pro",
+                   vid_pid="373B:112D", percent=95, mv=4272, source="fixture")
+        self.bindings.set_binding(device_uid=live_uid, vid_pid="373B:112D",
+                                  selected_model_id="atk_a9_pro", identity_basis="fixture")
+
+        username = "PendingFixtureUser"
+        hostname = "PendingFixtureHost"
+        serial = "PENDING-RAW-SERIAL"
+        raw_path = br"\\?\hid#vid_391d&pid_1a01#pending_private_collection"
+        private_path = r"D:\PendingFixturePrivate\trace.csv"
+        pending = self.pending_collection(
+            path=raw_path, usage_page=0xFF01, usage=0x10, serial_number=serial,
+            product_string=f"VGN {username} {hostname}", manufacturer_string=private_path,
+        )
+        pending_event = self.run_query([pending])
+        pending_event["last_success"] = live_event["last_success"]
+        pending_zip = self.root / "pending.zip"
+        coexist_zip = self.root / "coexist.zip"
+        after_unplug_zip = self.root / "after-unplug.zip"
+
+        with patch("dashboard.BINDINGS_PATH", self.bindings.path), \
+             patch("dashboard.read_samples", return_value=[row]) as samples, \
+             patch("dashboard.TaskbarBadge.start", return_value=False), \
+             patch("dashboard.QMessageBox.information") as message, \
+             patch("dashboard.QFileDialog.getSaveFileName",
+                   side_effect=[(str(path), "") for path in (pending_zip, coexist_zip, after_unplug_zip)]), \
+             patch.dict(os.environ, {"USERNAME": username, "COMPUTERNAME": hostname}), \
+             patch("hid.enumerate", return_value=[pending, dict(pending, interface_number=2)]) as enumerate_hid, \
+             patch("hid.device") as hid_factory, \
+             patch("protocols.hid_transport.query_hid_report_lengths", return_value=(0, 65, 9)) as metadata:
+            window = Dashboard(start_worker=False)
+            self.addCleanup(lambda: (window.tray.hide(), window._cleanup_badge(), window.deleteLater()))
+            window.on_result(live_event)
+            self.assertEqual(window.main_pct.text(), "95%")
+            self.assertTrue(window.home_chart.rows)
+
+            window.on_result(pending_event)
+            window.update_clock()
+            self.assertIn("Dragonfly 3 SE", window.card_model_label.text())
+            self.assertEqual(window.slot_state_pill.text(), "待适配")
+            self.assertIn(PENDING_CAPTURE_HINT, window.status_left.text())
+            self.assertEqual((window.main_pct.text(), window.main_voltage.text()), ("--", "--"))
+            self.assertFalse(window.home_chart.rows)
+            self.assertIn("Dragonfly 3 SE", window.tray.toolTip())
+            self.assertNotIn("95%", window.tray.toolTip())
+            self.assertNotIn("4.272", window.tray.toolTip())
+            self.assertNotIn("休眠", window.tray.toolTip())
+            self.assertNotIn("391D", window.card_model_label.text())
+            self.assertEqual([window.device_selector.itemData(i)
+                              for i in range(window.device_selector.count())], [live_uid])
+            self.assertFalse(window.btn_reselect_model.isEnabled())
+            window._prompt_reselect_model()
+            message.assert_not_called()
+            samples.reset_mock()
+            window.export_diagnostic_zip_action()
+            samples.assert_not_called()
+
+            window.on_result(live_event)
+            self.assertTrue(window.btn_reselect_model.isEnabled())
+            window.active_device_uid = "an-unrelated-selected-archive"
+            second_pending = self.pending_collection(product_id=0x1A04)
+            enumerate_hid.return_value = [
+                pending, dict(pending, interface_number=2), second_pending,
+                collection(b"ready-hid", product_id=0x112D),
+            ]
+            samples.reset_mock()
+            window.export_diagnostic_zip_action()
+            samples.assert_called_once_with(None, limit=2000, device_uid=live_uid)
+
+            # The ready mouse can disappear before the next polling result.
+            enumerate_hid.return_value.pop()
+            samples.reset_mock()
+            window.export_diagnostic_zip_action()
+            samples.assert_not_called()
+            self.assertEqual(enumerate_hid.call_count, 3)
+            metadata.assert_any_call(raw_path)
+            hid_factory.assert_not_called()
+
+        for path, expected_ids, expected_count in (
+            (pending_zip, ["391D:1A01"], 0),
+            (coexist_zip, ["391D:1A01", "391D:1A04"], 1),
+            (after_unplug_zip, ["391D:1A01", "391D:1A04"], 0),
+        ):
+            with self.subTest(zip=path.name), zipfile.ZipFile(path) as bundle:
+                snapshot = json.loads(bundle.read("device_profile_snapshot.json"))
+                manifest = json.loads(bundle.read("manifest.json"))
+                self.assertEqual([item["vid_pid"] for item in snapshot["pending_devices"]], expected_ids)
+                self.assertEqual(manifest["device_summary"]["pending_devices"], snapshot["pending_devices"])
+                self.assertEqual(manifest["sample_count"], expected_count)
+                self.assertEqual(snapshot["device_uid"], live_uid if expected_count else None)
+                descriptors = json.loads(bundle.read("hid_descriptors_sanitized.json"))
+                lengths = [item["feature_report_length"] for item in descriptors if item["vid_pid"] == "391D:1A01"]
+                self.assertEqual(lengths, [9, 9])
+                for name in bundle.namelist():
+                    contents = bundle.read(name).decode("utf-8")
+                    for secret in (username, hostname, serial, "pending_private_collection", "PendingFixturePrivate"):
+                        self.assertNotIn(secret, contents)
 
 
 class V082GhostAndNearlinkTests(unittest.TestCase):

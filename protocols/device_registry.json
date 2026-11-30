@@ -89,6 +89,92 @@
     "373B:2152",
     "373B:215E"
   ],
+  "pending_devices": {
+    "373B:1147": {
+      "brand": "ATK",
+      "display_name": "ATK A9 Pro Max HECHI",
+      "protocol_family": "hechi_pending",
+      "link_role": "wired_usb"
+    },
+    "373B:1148": {
+      "brand": "ATK",
+      "display_name": "ATK HECHI 通用接收器",
+      "protocol_family": "hechi_pending",
+      "link_role": "wireless_dongle"
+    },
+    "373B:1196": {
+      "brand": "ATK",
+      "display_name": "ATK HECHI 通用接收器",
+      "protocol_family": "hechi_pending",
+      "link_role": "wireless_dongle"
+    },
+    "373B:10D8": {
+      "brand": "ATK",
+      "display_name": "ATK X1 Holtek",
+      "protocol_family": "holtek_legacy_pending",
+      "link_role": "wired_usb"
+    },
+    "373B:10EC": {
+      "brand": "ATK",
+      "display_name": "ATK U2 Pro Holtek",
+      "protocol_family": "holtek_legacy_pending",
+      "link_role": "wired_usb"
+    },
+    "373B:10F0": {
+      "brand": "ATK",
+      "display_name": "ATK Holtek 通用接收器",
+      "protocol_family": "holtek_legacy_pending",
+      "link_role": "wireless_dongle"
+    },
+    "373B:10F1": {
+      "brand": "ATK",
+      "display_name": "ATK Holtek 通用接收器",
+      "protocol_family": "holtek_legacy_pending",
+      "link_role": "wireless_dongle"
+    },
+    "391D:1A01": {
+      "brand": "VGN",
+      "display_name": "VGN Dragonfly 3 SE",
+      "protocol_family": "vgn_dragonfly3",
+      "link_role": "wireless_dongle"
+    },
+    "391D:1A04": {
+      "brand": "VGN",
+      "display_name": "VGN ryMs 通用接收器",
+      "protocol_family": "vgn_ryms",
+      "link_role": "wireless_dongle"
+    },
+    "391D:1A08": {
+      "brand": "VGN",
+      "display_name": "VGN ryMs 通用接收器",
+      "protocol_family": "vgn_ryms",
+      "link_role": "wireless_dongle"
+    },
+    "391D:1A13": {
+      "brand": "VGN",
+      "display_name": "VGN ryMs 通用接收器",
+      "protocol_family": "vgn_ryms",
+      "link_role": "wireless_dongle"
+    },
+    "391D:1A25": {
+      "brand": "VGN",
+      "display_name": "VGN ryMs 通用接收器",
+      "protocol_family": "vgn_ryms",
+      "link_role": "wireless_dongle"
+    },
+    "391D:1A2B": {
+      "brand": "VGN",
+      "display_name": "VGN ryMs 通用接收器",
+      "protocol_family": "vgn_ryms",
+      "link_role": "wireless_dongle"
+    },
+    "391D:1A41": {
+      "brand": "VGN",
+      "display_name": "VGN ryMs 通用接收器",
+      "protocol_family": "vgn_ryms",
+      "link_role": "wireless_dongle"
+    }
+  },
   "receivers": {
     "373B:112D": {
       "vid": "0x373B",

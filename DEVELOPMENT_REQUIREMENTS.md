@@ -4,7 +4,9 @@
 
 ## 协议与电量
 
-- 由 [设备注册表](protocols/device_registry.json) 限定可查询的 VID/PID 和 HID 集合，按协议核对报告长度。已启用家族为 `nordic52`、`nordic54`、`evision_nearlink` 和 `holtek_nano8k`，`nano_ff05` 仍为 `pending_capture`。目录占位或协议待核实的槽位保持零主动发包。新增 VID/PID、报文字节和字段含义须有可追溯的实测依据。查询保持只读，禁止修改固件、DPI、回报率、官方配置或代理。
+- 由 [设备注册表](protocols/device_registry.json) 限定可查询的 VID/PID 和 HID 集合，按协议核对报告长度。已启用家族为 `nordic52`、`nordic54`、`evision_nearlink` 和 `holtek_nano8k`，`nano_ff05` 仍为 `pending_capture`。
+- `catalog_only` 是型号验证等级。已启用协议的目录型号通过白名单和 HID 守卫后，可发送只读电量查询。独立待适配目录的 `pending_capture` 条目仅按 VID/PID 识别，禁止通过 `open_path` 打开 HID 通信接口和收发 Input、Output、Feature 报文。轮询和手动导出保留设备枚举与零访问权限的只读描述符元数据查询。选路顺序为可查询接口、已支持但待确认型号的接口、待适配设备、现有接口异常。
+- 启用新 VID/PID、报文字节和字段含义须有可追溯的实测依据。查询保持只读，禁止修改固件、DPI、回报率、官方配置或代理。
 - 共用接收器的型号由用户确认后写入 `device_bindings.json`。处于 `ambiguous_unbound` 时保留固件原报口径，完成绑定后才启用对应机型 LUT。Holtek 8K Nano 无线在绑定前零发包。若同时存在可查询接口，优先查询该接口。已绑定的 Holtek 无线接收器与同型号 USB 并存时，优先查询唯一通过 HID 校验的有线接口，否则沿用无线查询。
 - 报文合法、百分比合法、候选电压范围分别记录。电压越界仍保留合法固件电量和 `voltage_raw`。校准来自实测，候选电压在范围内只说明可显示。
 - [电压估算器](voltage_soc.py) 保留 15 点分段 LUT、25 mV 压降门限连续两帧确认、15 mV 回弹容差、无线单调防抖与快速解锁。估算以 1% 为步进，`< 3722 mV` 标注低段外推。缺电压或未标定机型回退固件原报。F1 V2 Ultimate 的满刻度要求固件报 100% 且当前与滤波电压均达到 4.300 V，否则有效电压估算封顶 99%。该门限为满电记录中最低的固件满刻度读数留出 13 mV 余量。
@@ -24,7 +26,7 @@
 - `battery_history.csv` 的 V0.1/V0.2 历史与 `battery_samples.v1.csv` 永久只读。新有效采样只追加到 `battery_samples.v2.csv`。保留原始字段和异常样本，估算仅在运行时推演。表头不符或尾行截断时拒绝追加，保留现场。
 - V2 样本含 `schema_version=2`、`device_uid`、`vid_pid`、`model_id`、`protocol_family`、`link_mode` 和 `battery_source_mode`。按每行 `app_version` 显示来源版本。设备标识为接收器序列号摘要或路径摘要，路径摘要可能随接入方式改变。旧记录的未知字段保留，缺时区仅为显示与排序暂按本地时间解释并标记。界面默认读 50,000 条，完整导出使用 `limit=None`。
 - 查询诊断和软件日志独立轮转，`query_events.v1.jsonl` 与 `app.log` 各约 1 MB 并保留 3 个备份。失败事件进诊断日志。仅排查时短时启用 `ATK_PULSE_DEBUG=1` 记录详细报文。单条异常巨大的记录仍可能超过目标大小。
-- 周期 CSV 与诊断 ZIP 在本地生成，剔除用户名、主机名、绝对路径和原始序列号。导出目标须是独立文件。运行保持 100% 离线，诊断资料由用户决定是否提交。备份和回退只处理程序或源码，原始 CSV 与用户配置应保留。
+- 周期 CSV 与诊断 ZIP 在本地生成，剔除用户名、主机名、绝对路径和原始序列号。导出目标须是独立文件。诊断 ZIP 的 `device_profile_snapshot.json` 使用 `pending_devices` 独立记录当次枚举所见的待适配设备，待适配身份无电量样本。运行保持 100% 离线，诊断资料由用户决定是否提交。备份和回退只处理程序或源码，原始 CSV 与用户配置应保留。
 
 ## 图表与界面
 

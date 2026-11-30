@@ -6,13 +6,14 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from collections.abc import Iterable
 from datetime import datetime
 from pathlib import Path
 
 from build_info import resource_path
 
 from .codecs import get_codec
-from .types import DeviceBinding, HidMatchRule, ModelEntry, ReceiverEntry, ResolvedDevice
+from .types import DeviceBinding, HidMatchRule, ModelEntry, PendingDeviceEntry, ReceiverEntry, ResolvedDevice
 
 DEFAULT_REGISTRY_PATH = Path(__file__).resolve().with_name("device_registry.json")
 
@@ -64,6 +65,7 @@ class DeviceRegistry:
         excluded_vid_pids: set[str] | frozenset[str] = frozenset(),
         compx_cid_mid_catalog: dict[str, dict[str, str]] | None = None,
         bitmouse_cid_mid_catalog: dict[str, dict[str, str]] | None = None,
+        pending_devices: dict[str, PendingDeviceEntry] | None = None,
     ) -> None:
         self.receivers = receivers
         self.models = models
@@ -71,6 +73,13 @@ class DeviceRegistry:
         self.multi_protocol_receivers = list(multi_protocol_receivers)
         self._all_receivers = list(receivers.values()) + self.multi_protocol_receivers
         self.excluded_vid_pids = frozenset(vp.upper() for vp in excluded_vid_pids)
+        self.pending_devices = dict(pending_devices or {})
+        active = {receiver.vid_pid for receiver in self._all_receivers}
+        pending = self.pending_devices.keys()
+        excluded = self.excluded_vid_pids
+        overlaps = (active & pending) | (active & excluded) | (pending & excluded)
+        if overlaps:
+            raise ValueError(f"VID:PID overlap in active, pending or excluded entries: {', '.join(sorted(overlaps))}")
         self.compx_cid_mid_catalog = dict(compx_cid_mid_catalog or {})
         self.bitmouse_cid_mid_catalog = dict(bitmouse_cid_mid_catalog or {})
 
@@ -117,7 +126,8 @@ class DeviceRegistry:
             rule = _parse_hid_rule(rraw.get("hid_match_override"), proto_defaults.get(fam, HidMatchRule()))
             vid = _parse_int(rraw["vid"])
             pid = _parse_int(rraw["pid"])
-            assert vid is not None and pid is not None
+            if vid is None or pid is None or vp_str.upper() != f"{vid:04X}:{pid:04X}":
+                raise ValueError(f"Receiver VID:PID key does not match USB IDs: {vp_str}")
             return ReceiverEntry(
                 vid_pid=vp_str.upper(),
                 vid=vid,
@@ -138,6 +148,19 @@ class DeviceRegistry:
             vp = rraw["vid_pid"]
             multi_receivers.append(_parse_receiver_entry(vp, rraw))
 
+        pending_devices: dict[str, PendingDeviceEntry] = {}
+        for vp, entry in raw.get("pending_devices", {}).items():
+            vid_pid = vp.upper()
+            if vid_pid in pending_devices:
+                raise ValueError(f"Duplicate pending VID:PID: {vid_pid}")
+            pending_devices[vid_pid] = PendingDeviceEntry(
+                vid_pid=vid_pid,
+                brand=entry["brand"],
+                display_name=entry["display_name"],
+                protocol_family=entry["protocol_family"],
+                link_role=entry["link_role"],
+            )
+
         excluded = frozenset(str(vp).upper() for vp in raw.get("excluded_vid_pids", []))
         cid_mid_catalog = dict(raw.get("compx_cid_mid_catalog") or {})
         bitmouse_cid_mid_catalog = dict(raw.get("bitmouse_cid_mid_catalog") or {})
@@ -150,6 +173,7 @@ class DeviceRegistry:
             excluded_vid_pids=excluded,
             compx_cid_mid_catalog=cid_mid_catalog,
             bitmouse_cid_mid_catalog=bitmouse_cid_mid_catalog,
+            pending_devices=pending_devices,
         )
 
     def receiver_list(self) -> list[ReceiverEntry]:
@@ -165,6 +189,11 @@ class DeviceRegistry:
     def get_receivers(self, vid: int, pid: int) -> list[ReceiverEntry]:
         vp = f"{vid:04X}:{pid:04X}"
         return [r for r in self._all_receivers if r.vid_pid == vp]
+
+    def match_pending_devices(self, vid_pids: Iterable[str]) -> list[PendingDeviceEntry]:
+        """Resolve the distinct catalog entries visible in an enumeration snapshot."""
+        visible = {vp.upper() for vp in vid_pids}
+        return [self.pending_devices[vp] for vp in sorted(visible & self.pending_devices.keys())]
 
     def is_excluded(self, vid: int, pid: int) -> bool:
         return f"{vid:04X}:{pid:04X}" in self.excluded_vid_pids
