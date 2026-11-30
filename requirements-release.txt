@@ -1,0 +1,4 @@
+PySide6-Essentials==6.12.0
+hidapi==0.15.0
+PyInstaller==6.22.3
+pyinstaller-hooks-contrib==2026.10

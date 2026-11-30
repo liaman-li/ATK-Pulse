@@ -14,6 +14,7 @@ import winreg
 from dataclasses import asdict
 from datetime import datetime, timedelta
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from PySide6.QtCore import QEvent, QSettings, Qt, QTimer, QRectF, QPointF, QSize, QUrl
 from PySide6.QtGui import (
@@ -108,6 +109,7 @@ def vertical(*widgets, spacing=9, margins=(16, 14, 16, 14)):
 
 
 PENDING_CAPTURE_HINT = "可在偏好设置导出脱敏诊断 ZIP 提交反馈"
+SMOKE_MUTEX_NAME = "Local\\ATK_Pulse_smoke_single_instance"
 
 
 def tiny_button(label: str, primary=False):
@@ -527,9 +529,12 @@ class Dashboard(QMainWindow):
     DEVICE_CHANGE_TRAILING_MS = 1200
     REPLUG_RETRY_DELAYS_MS = (2000, 4000)
 
-    def __init__(self, start_worker=True):
+    def __init__(self, start_worker=True, *, settings_path: Path | None = None):
         super().__init__()
-        self.settings = QSettings("PersonalTools", "ATKBatteryMonitorV02")
+        if settings_path is None:
+            self.settings = QSettings("PersonalTools", "ATKBatteryMonitorV02")
+        else:
+            self.settings = QSettings(str(settings_path), QSettings.Format.IniFormat)
         self.dark = False  # V0.6 uses unified Iris Greenhouse light translucent palette
         self.allow_quit = False
         self.last_reading = None
@@ -2764,12 +2769,12 @@ class Dashboard(QMainWindow):
         if self._closing:
             self._complete_exit()
 
-    def _complete_exit(self):
+    def _complete_exit(self, exit_code: int = 0):
         self._cleanup_badge()
         self.allow_quit = True
         self.close()
         self.tray.hide()
-        QApplication.instance().quit()
+        QApplication.instance().exit(exit_code)
 
     def exit_app(self):
         self.allow_quit = True
@@ -2794,11 +2799,12 @@ def singleton(name="Local\\ATK_Battery_Monitor_V02_single_instance"):
 
 
 def main():
-    # Only the personal V0.2+ instance is guarded; V0.1 remains untouched.
-    lock = singleton()
+    smoke = "--smoke" in sys.argv
+    lock = singleton(SMOKE_MUTEX_NAME) if smoke else singleton()
     if lock is None:
-        return 0
+        return 1 if smoke else 0
     kernel, handle = lock
+    settings_dir = None
     try:
         APP_DIR.mkdir(parents=True, exist_ok=True)
         from logging.handlers import RotatingFileHandler
@@ -2813,7 +2819,16 @@ def main():
         app = QApplication(sys.argv)
         app.setQuitOnLastWindowClosed(False)
         app.setWindowIcon(load_app_icon())
-        window = Dashboard(start_worker="--smoke" not in sys.argv)
+        settings_path = None
+        if smoke:
+            ini_path = os.environ.get("ATK_SMOKE_INI")
+            if ini_path:
+                settings_path = Path(ini_path)
+                settings_path.parent.mkdir(parents=True, exist_ok=True)
+            else:
+                settings_dir = TemporaryDirectory(prefix="atk-pulse-smoke-")
+                settings_path = Path(settings_dir.name) / "settings.ini"
+        window = Dashboard(start_worker=not smoke, settings_path=settings_path)
         if "--minimized" not in sys.argv:
             window.show()
         else:
@@ -2821,18 +2836,30 @@ def main():
             if hasattr(window, "tick"):
                 window.tick.setInterval(5000)
             QTimer.singleShot(300, window._trim_if_hidden)
-        if "--smoke" in sys.argv:
-            # Smoke mode renders the exact UI with unavailable values into isolated output path.
+        if smoke:
             out = Path(os.environ.get("ATK_SMOKE_OUT") or (APP_DIR / "atk_pulse_smoke.png"))
             out.parent.mkdir(parents=True, exist_ok=True)
-            QTimer.singleShot(1000, lambda: (window.grab().save(str(out)), window.exit_app()))
-        code = app.exec()
-        return code
+
+            def capture_smoke():
+                exit_code = 1
+                try:
+                    if window.grab().save(str(out), "PNG"):
+                        exit_code = 0
+                    else:
+                        log.error("Could not save smoke screenshot to %s", out)
+                except Exception:
+                    log.exception("Could not capture smoke screenshot")
+                window._complete_exit(exit_code)
+
+            QTimer.singleShot(1000, capture_smoke)
+        return app.exec()
     except Exception:
         log.exception("Application startup failure")
         raise
     finally:
         kernel.CloseHandle(handle)
+        if settings_dir is not None:
+            settings_dir.cleanup()
 
 
 if __name__ == "__main__":

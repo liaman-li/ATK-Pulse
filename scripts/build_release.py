@@ -143,6 +143,7 @@ def build() -> tuple[Path, Path]:
         "PyInstaller",
         "--noconfirm",
         "--clean",
+        "--noupx",
         "--onedir",
         "--noconsole",
         "--name",

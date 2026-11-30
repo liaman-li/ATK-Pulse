@@ -3,6 +3,7 @@ import csv
 import hashlib
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -1300,6 +1301,100 @@ class CleanRoomAndMultiDeviceV07Tests(unittest.TestCase):
                 self.assertTrue(bpath.is_file())
                 self.assertEqual(w.main_pct.text(), '82%')
                 self.assertIsNotNone(w.badge)
+
+
+class PackagedSmokeTests(unittest.TestCase):
+    def run_smoke(self, root, screenshot, *, ini_path=None, launcher=None):
+        env = {
+            **os.environ,
+            "QT_QPA_PLATFORM": "offscreen",
+            "LOCALAPPDATA": str(root / "localappdata"),
+            "ATK_BATTERY_DATA_DIR": str(root / "runtime"),
+            "ATK_SMOKE_OUT": str(screenshot),
+        }
+        env.pop("ATK_SMOKE_INI", None)
+        if ini_path is not None:
+            env["ATK_SMOKE_INI"] = str(ini_path)
+        return subprocess.run(
+            [sys.executable, *(launcher or ("main.py",)), "--smoke"],
+            cwd=Path(__file__).resolve().parents[1],
+            env=env,
+            timeout=30,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+
+    def test_smoke_runs_with_normal_instance_held_and_rejects_smoke_collision(self):
+        from PySide6.QtGui import QImage
+        from dashboard import SMOKE_MUTEX_NAME, singleton
+
+        normal_lock = singleton()
+        self.assertIsNotNone(normal_lock)
+        kernel, handle = normal_lock
+        self.addCleanup(kernel.CloseHandle, handle)
+        with tempfile.TemporaryDirectory(dir=TEST_ROOT) as tmp:
+            root = Path(tmp)
+            png = root / "smoke.png"
+            result = self.run_smoke(root, png)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(QImage(str(png), "PNG").isNull())
+
+            smoke_lock = singleton(SMOKE_MUTEX_NAME)
+            self.assertIsNotNone(smoke_lock)
+            smoke_kernel, smoke_handle = smoke_lock
+            self.addCleanup(smoke_kernel.CloseHandle, smoke_handle)
+            busy_png = root / "busy.png"
+            result = self.run_smoke(root, busy_png)
+            self.assertNotEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(busy_png.exists())
+
+    def test_smoke_returns_failure_when_screenshot_cannot_be_saved(self):
+        with tempfile.TemporaryDirectory(dir=TEST_ROOT) as tmp:
+            root = Path(tmp)
+            png = root / "blocked.png"
+            png.mkdir()
+            result = self.run_smoke(root, png)
+            self.assertNotEqual(result.returncode, 0, result.stderr)
+            log = (root / "runtime" / "app.log").read_text(encoding="utf-8")
+            self.assertIn("Could not save smoke screenshot", log)
+
+    def test_smoke_uses_an_ini_with_or_without_an_explicit_path(self):
+        probe = """
+from pathlib import Path
+from PySide6.QtCore import QSettings
+import dashboard
+
+class ProbeDashboard(dashboard.Dashboard):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        assert self.worker is None
+        assert self.settings.format() == QSettings.Format.IniFormat
+        self.settings.setValue("smoke_fixture", "isolated")
+        self.settings.sync()
+        Path(dashboard.APP_DIR / "ini-path.txt").write_text(self.settings.fileName(), encoding="utf-8")
+
+dashboard.Dashboard = ProbeDashboard
+raise SystemExit(dashboard.main())
+"""
+        with tempfile.TemporaryDirectory(dir=TEST_ROOT) as tmp:
+            base = Path(tmp)
+            for use_explicit_path in (True, False):
+                with self.subTest(explicit=use_explicit_path):
+                    root = base / str(use_explicit_path)
+                    ini = root / "qt" / "smoke.ini" if use_explicit_path else None
+                    result = self.run_smoke(root, root / "smoke.png", ini_path=ini, launcher=("-c", probe))
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    actual = Path((root / "runtime" / "ini-path.txt").read_text(encoding="utf-8"))
+                    if ini is not None:
+                        self.assertEqual(actual.resolve(), ini.resolve())
+                        self.assertIn("smoke_fixture=isolated", ini.read_text(encoding="utf-8"))
+                    else:
+                        self.assertTrue(actual.is_absolute())
+                        self.assertEqual(actual.suffix, ".ini")
+                        self.assertFalse(actual.parent.exists())
 
 
 class V08UiAndReleaseTests(unittest.TestCase):
