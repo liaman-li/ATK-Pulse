@@ -50,6 +50,7 @@
 | 验证等级 (`verification_tier`) | 说明 | 当前状态 |
 | --- | --- | --- |
 | `verified` | 实机验证协议 + 已标定 15 点电压 LUT | `ATK F1 V2 Ultimate (373B:11D9)` |
+| `verified_community` | 社区实机验证，显示固件原报，未标定 | ATK X1 Ultimate 无线（`373B:101B`，CompX CID 2 / MID 46）。有线（`373B:103D`）仍为 `catalog_only` |
 | `protocol_known_uncalibrated` | 协议已知，显示固件原报 | 例如 ATK A9 Pro 和 ATK X1 星闪版 |
 | `catalog_only` | 型号验证等级。挂在已启用协议下的条目通过白名单与 HID 校验后，可发只读电量查询 | 详见[开发与验收要求](DEVELOPMENT_REQUIREMENTS.md#协议与电量) |
 | `pending_capture` | 待适配目录仅识别，零 HID 通信打开和零报文收发。轮询和诊断导出保留只读描述符枚举 | 可识别，电量待适配 |
@@ -102,3 +103,4 @@
 - **开源协议**：本项目以 [GNU General Public License v3.0 or later (GPL-3.0-or-later)](LICENSE) 发布，完整协议文本见根目录 `LICENSE`。
 - **协议研究致谢**：感谢 `NabuCasa`、`atk-f1-battery` 与 `VGN Hub` 开源社区对 Nordic HID 通信特征的公开探索与参考文档；`ATK-Pulse` 底层 `protocols/` 模块全部经过净室重写并遵循 GPL-3.0 合规边界。
 - **ATK A9 Pro 适配**覆盖 USB 有线、8K Nano 无线与双口并存时的选路修复，包含实机验证和回归测试。感谢 [@MDCY9008](https://github.com/MDCY9008) · [PR #2](https://github.com/liaman-li/ATK-Pulse/pull/2) · [PR #3](https://github.com/liaman-li/ATK-Pulse/pull/3)
+- **ATK X1 Ultimate 无线验证**感谢 [@fan2656226514fan](https://github.com/fan2656226514fan) 提供 `373B:101B` 接收器的脱敏实测数据，确认可读取固件原报电量和原始电压。[Issue #4](https://github.com/liaman-li/ATK-Pulse/issues/4)

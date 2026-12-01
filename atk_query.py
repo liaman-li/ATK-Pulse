@@ -404,7 +404,7 @@ class TargetQuery:
                             cid, mid = cached_cm
                             event["cid_mid"] = f"{cid},{mid}"
                             cid_model = (
-                                self.registry.lookup_compx_cid_mid(cid, mid)
+                                self.registry.lookup_compx_cid_mid(cid, mid, vid_pid=receiver.vid_pid)
                                 if receiver.protocol_family == "nordic52"
                                 else self.registry.lookup_bitmouse_cid_mid(cid, mid)
                             )

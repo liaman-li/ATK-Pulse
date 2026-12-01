@@ -8195,7 +8195,8 @@
     "2,46": {
       "model_id": "compx_cid_2_46",
       "brand": "ATK",
-      "display_name": "ATK X1 Ultimate"
+      "display_name": "ATK X1 Ultimate",
+      "verified_community_vid_pid": "373B:101B"
     },
     "2,47": {
       "model_id": "compx_cid_2_47",

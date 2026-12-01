@@ -198,8 +198,10 @@ class DeviceRegistry:
     def is_excluded(self, vid: int, pid: int) -> bool:
         return f"{vid:04X}:{pid:04X}" in self.excluded_vid_pids
 
-    def lookup_compx_cid_mid(self, cid: int, mid: int) -> ModelEntry | None:
-        """Resolve a CompX (CID, MID) pair to a ModelEntry without inventing any LUT."""
+    def lookup_compx_cid_mid(
+        self, cid: int, mid: int, *, vid_pid: str | None = None
+    ) -> ModelEntry | None:
+        """Resolve a CompX identity with any verification specific to its receiver."""
         item = self.compx_cid_mid_catalog.get(f"{int(cid)},{int(mid)}")
         if not item:
             return None
@@ -207,11 +209,12 @@ class DeviceRegistry:
         existing = self.models.get(model_id)
         if existing is not None:
             return existing
+        is_community_verified = vid_pid is not None and vid_pid == item.get("verified_community_vid_pid")
         return ModelEntry(
             model_id=model_id,
             brand=item.get("brand", "ATK"),
             display_name=item.get("display_name", f"ATK Mouse ({cid},{mid})"),
-            verification_tier="catalog_only",
+            verification_tier="verified_community" if is_community_verified else "catalog_only",
             calibration_status="uncalibrated",
             lut_profile_id=None,
             protocol_family="nordic52",

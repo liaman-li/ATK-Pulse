@@ -1780,6 +1780,46 @@ class V08UiAndReleaseTests(unittest.TestCase):
 
 
 class V081EcosystemTests(unittest.TestCase):
+    def test_x1_ultimate_community_verification_is_scoped_to_reported_wireless_pair(self):
+        with tempfile.TemporaryDirectory(dir=TEST_ROOT) as tmp:
+            bstore = BindingStore(Path(tmp) / 'bindings.json')
+            cases = (
+                (0x101B, 46, 'compx_cid_2_46', 'ATK X1 Ultimate', 'verified_community'),
+                (0x101B, 43, 'compx_cid_2_43', 'ATK X1 Ultra', 'catalog_only'),
+                (0x1278, 46, 'compx_cid_2_46', 'ATK X1 Ultimate', 'catalog_only'),
+                (0x103D, None, 'compx_wired_373b_103d', 'ATK X1 Ultimate', 'catalog_only'),
+            )
+            for pid, mid, model_id, display_name, verification_tier in cases:
+                with self.subTest(pid=f'{pid:04X}', mid=mid):
+                    dev = Mock()
+                    dev.write.side_effect = len
+                    battery_reply = packet(percent=75, voltage=4000)
+                    if mid is None:
+                        dev.read.side_effect = [[], battery_reply]
+                    else:
+                        identity_reply = [8, 0x10, 0, 0, 0, 2, 2, mid, *([0] * 9)]
+                        identity_reply[-1] = (0x55 - sum(identity_reply)) % 256
+                        dev.read.side_effect = [[], battery_reply, identity_reply]
+                    devices = [collection(product_id=pid, output_report_length=17)]
+                    query = TargetQuery(
+                        lambda: devices, lambda: dev, lambda *args: nullcontext(),
+                        binding_store=bstore, legacy_history_probe=lambda: False,
+                    )
+                    reading = query('q-x1-ultimate', 'auto', threading.Event())
+                    self.assertEqual(reading['outcome'], 'success')
+                    self.assertEqual(reading['cid_mid'], None if mid is None else f'2,{mid}')
+                    self.assertEqual(reading['model_id'], model_id)
+                    self.assertEqual(reading['model_display_name'], display_name)
+                    self.assertEqual(reading['verification_tier'], verification_tier)
+                    self.assertEqual(reading['calibration_status'], 'uncalibrated')
+                    self.assertEqual(reading['battery_source_mode'], 'firmware_reported')
+                    self.assertEqual(reading['charging_state'], 'unknown')
+                    self.assertIsNone(reading['lut_profile_id'])
+                    self.assertEqual(reading['percent'], 75)
+                    self.assertEqual(reading['voltage_mv'], 4000)
+                    expected_commands = [0x04] if mid is None else [0x04, 0x10]
+                    self.assertEqual([call.args[0][1] for call in dev.write.call_args_list], expected_commands)
+
     def test_v081_hid_caps_length_guard_10c9_and_12af_cross_protocol(self):
         reg = DeviceRegistry.load()
         compx_cnt = sum(1 for r in reg.receiver_list() if r.protocol_family == 'nordic52')
