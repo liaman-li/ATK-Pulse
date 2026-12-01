@@ -44,6 +44,13 @@
 - 遵循仓库 [许可证](LICENSE)。已经清除旧上游原型包及其调试变量，现役源码和文档继续遵守净室边界。公开的协议研究出处和项目致谢统一维护在 [README](README.md#开源许可与致谢)。
 - 构建前确认目标 EXE 已退出。已验收的常规改动以 Git 版本回退，便携版以对应正式发布包回退。
 
+### 云端发版
+
+- [发版工作流](.github/workflows/release.yml) 由小写附注标签 `vX.Y.Z` 的推送触发。标签须与 `APP_VERSION` 一致，且指向已进入 `origin/main` 历史的提交。`workflow_dispatch` 在任意 ref 上均只执行干跑，保留 7 天构建产物，跳过构建证明和草稿发布。
+- `build_and_verify` 仅授予 `contents: read`，在 Windows x64 上以 Python 3.11 安装 `requirements-release.txt` 的锁定依赖。隔离验收须无失败、无错误、无跳过，且 `hardware_access=false`。打包使用 PyInstaller `--noupx`，将最终 ZIP 解包后限时执行离屏 `--smoke`。退出码须为 0，PNG 须有效且非空，启动日志须包含目标版本。验证通过后生成 `SHA256SUMS.txt`，与 ZIP 一起上传为临时构建产物。
+- `publish_draft` 只在标签推送触发且构建验证通过时运行，授予 `contents: write`、`id-token: write` 和 `attestations: write`。下载构建产物并重算 ZIP 的 SHA-256，与清单逐字节比对。已有同标签的草稿或正式 Release 时直接中止，禁止覆盖。通过 `actions/attest@v4` 为该 ZIP 签发构建证明，再用 `gh release create --draft --verify-tag` 创建草稿并附上 ZIP 与清单。
+- 维护者核对草稿说明、校验和与构建证明后手动发布，再下载并同步同一份云端 ZIP。
+
 ## 隔离验收
 
 [GitHub Actions CI](.github/workflows/ci.yml) 在 `windows-latest` 运行隔离验收并校验 `hardware_access: false`。合入 `main` 的 PR 必须通过 GitHub Actions 的 `Windows isolated acceptance` 检查。
@@ -57,5 +64,5 @@ $env:LOCALAPPDATA = Join-Path $acceptance 'localappdata'
 ```
 
 - 自动验收使用模拟设备和隔离设置，结果应标记 `hardware_access: false`。覆盖协议错误、超时、取消、竞争、线程投递、Windows 互斥、存储与诊断失败、CSV 兼容和异常分析。
-- 便携 EXE 用 `--smoke` 离屏启动，设置 `QT_QPA_PLATFORM=offscreen`、隔离的 `ATK_BATTERY_DATA_DIR` 和独立 `ATK_SMOKE_OUT`。有中文字体渲染问题时可设 `QT_QPA_FONTDIR=C:\Windows\Fonts`。核对退出码、截图和启动日志。
+- 便携 EXE 用 `--smoke` 离屏启动，设置 `QT_QPA_PLATFORM=offscreen`、隔离的 `LOCALAPPDATA` 和 `ATK_BATTERY_DATA_DIR`，并用 `ATK_SMOKE_OUT` 指定独立截图路径、用 `ATK_SMOKE_INI` 指定临时 Qt INI。有中文字体渲染问题时可设 `QT_QPA_FONTDIR=C:\Windows\Fonts`。核对退出码、有效 PNG 和启动日志版本。
 - 实机验收另测活动、静置、移动后、开关鼠标、接收器拔插、快速刷新、查询中退出、系统睡眠恢复、长期运行与官方驱动共存。报告需区分已实测项和待验收项。若需观察放电，在日常充满后记录时间，约每五分钟采样，跳变只备注当时操作，到正常低电提醒即按日常方式补电。

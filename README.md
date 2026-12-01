@@ -1,6 +1,6 @@
 # ATK-Pulse
 
-**ATK / VXE / VGN 离线鼠标电量与电压监测工具（V0.8.6 · 鸢尾温室 UI）**
+**ATK / VXE / VGN 离线鼠标电量与电压监测工具（V0.8.7 · 鸢尾温室 UI）**
 **作者**：[Liebe Kiana (@liaman-li)](https://github.com/liaman-li/ATK-Pulse)
 
 [![CI](https://github.com/liaman-li/ATK-Pulse/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/liaman-li/ATK-Pulse/actions/workflows/ci.yml?query=branch%3Amain)
@@ -59,8 +59,16 @@
 ## 快速运行（Windows 10 / 11）
 
 ### 方式 A · 普通玩家推荐（Releases 绿色免安装版）
-1. 前往本仓库 [GitHub Releases](https://github.com/liaman-li/ATK-Pulse/releases) 下载对应版本的 Windows 便携包。
-2. 完整解压，双击 `ATK-Pulse\ATK-Pulse.exe`。首次启动、托盘操作和记录导出见随包分发的[使用说明](使用说明.txt)。
+1. 前往本仓库 [GitHub Releases](https://github.com/liaman-li/ATK-Pulse/releases) 下载 Windows 便携 ZIP 和同版本的 `SHA256SUMS.txt`。
+2. 在 ZIP 所在目录校验下载文件。
+   - 在 PowerShell 运行 `Get-FileHash -Algorithm SHA256 .\ATK-Pulse-V0.8.7-win64.zip`，将 `Hash` 与 `SHA256SUMS.txt` 中对应文件的摘要对照。
+   - 使用 GitHub CLI 运行以下命令，校验构建来源与发布标签。
+
+     ```powershell
+     gh attestation verify ATK-Pulse-V0.8.7-win64.zip --repo liaman-li/ATK-Pulse --signer-workflow liaman-li/ATK-Pulse/.github/workflows/release.yml --source-ref refs/tags/v0.8.7
+     ```
+
+3. 完整解压，双击 `ATK-Pulse\ATK-Pulse.exe`。首次启动、托盘操作和记录导出见随包分发的[使用说明](使用说明.txt)。
 
 ### 方式 B · 源码运行与本地打包
 1. 确保已准备 Python 3.11 环境（项目默认使用仓库内 `.venv` 与 `PySide6 + hidapi`）。
@@ -70,9 +78,10 @@
 .\.venv\Scripts\python.exe main.py
 ```
 
-3. 如需自行打包 Windows 绿色正式版：
+3. 如需本地打包，先安装[发版锁定依赖](requirements-release.txt)，再运行打包脚本。
 
 ```powershell
+.\.venv\Scripts\python.exe -m pip install --requirement requirements-release.txt
 .\.venv\Scripts\python.exe scripts\build_release.py
 ```
 
