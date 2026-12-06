@@ -722,6 +722,7 @@ class TaskbarBadge:
         on_left_click=None,
         on_right_click=None,
         on_position_changed=None,
+        on_visibility_changed=None,
         low_threshold: int = 20,
         position_mode: str = "auto",
         custom_x: int | None = None,
@@ -731,6 +732,7 @@ class TaskbarBadge:
         self.on_left_click = on_left_click
         self.on_right_click = on_right_click
         self.on_position_changed = on_position_changed
+        self.on_visibility_changed = on_visibility_changed
         self.percent: int | None = None
         self.stale: bool = True
         self.low_threshold: int = int(low_threshold)
@@ -852,6 +854,10 @@ class TaskbarBadge:
             raise ctypes.WinError(ctypes.get_last_error())
         self._hwnd = int(hwnd)
         _INSTANCES[self._hwnd] = self
+
+    @property
+    def is_visible(self) -> bool:
+        return self._visible
 
     @property
     def drag_unlocked(self) -> bool:
@@ -1274,16 +1280,27 @@ class TaskbarBadge:
             _user32.ReleaseDC(None, screen_dc)
 
         if raise_topmost or not self._visible:
-            _user32.SetWindowPos(
-                self._hwnd, _HWND_TOPMOST, x, y, w, h,
-                _SWP_NOACTIVATE | _SWP_SHOWWINDOW,
-            )
+            self._show_window(x, y, w, h)
+
+    def _show_window(self, x: int, y: int, w: int, h: int) -> None:
+        if not self._visible:
+            # Withdraw the tray icon before showing the badge. sync() restores
+            # the tray via _hide_window() if SetWindowPos fails.
             self._visible = True
+            if self.on_visibility_changed is not None:
+                self.on_visibility_changed(True)
+        if not _user32.SetWindowPos(
+            self._hwnd, _HWND_TOPMOST, x, y, w, h,
+            _SWP_NOACTIVATE | _SWP_SHOWWINDOW,
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
 
     def _hide_window(self) -> None:
         if self._hwnd and self._visible:
             _user32.ShowWindow(self._hwnd, _SW_HIDE)
             self._visible = False
+            if self.on_visibility_changed is not None:
+                self.on_visibility_changed(False)
         self._hovered = False
         self._tracking_leave = False
         self._hover_timer.stop()
@@ -1372,11 +1389,7 @@ class TaskbarBadge:
                     self._present_image(img, rect[0], rect[1], raise_topmost=need_topmost)
                     self._last_rect = rect
                 elif need_topmost:
-                    _user32.SetWindowPos(
-                        self._hwnd, _HWND_TOPMOST, rect[0], rect[1], rect[2], rect[3],
-                        _SWP_NOACTIVATE | _SWP_SHOWWINDOW,
-                    )
-                    self._visible = True
+                    self._show_window(*rect)
             finally:
                 self._in_sync = False
         except Exception as exc:

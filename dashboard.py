@@ -660,15 +660,18 @@ class Dashboard(QMainWindow):
         self.tray_menu = menu
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(self.tray_activated)
-        if QSystemTrayIcon.isSystemTrayAvailable():
-            self.tray.show()
+        self._tray_notice_timer = QTimer(self)
+        self._tray_notice_timer.setSingleShot(True)
+        self._tray_notice_timer.timeout.connect(self._apply_badge_visibility)
 
+        self.badge = None
         try:
             self.badge = TaskbarBadge(
                 enabled=badge_enabled,
                 on_left_click=self.toggle_dashboard,
                 on_right_click=self._show_badge_menu,
                 on_position_changed=self._on_badge_position_changed,
+                on_visibility_changed=self._sync_tray_visibility,
                 low_threshold=self.threshold.value(),
                 position_mode=self._badge_pos_mode,
                 custom_x=self._badge_custom_x,
@@ -678,7 +681,11 @@ class Dashboard(QMainWindow):
             self.destroyed.connect(lambda *_, b=self.badge: b.destroy())
         except Exception:
             log.warning("TaskbarBadge setup failed; continuing with tray icon only", exc_info=True)
+            if self.badge is not None:
+                self.badge.destroy()
             self.badge = None
+        if self.badge is None or not self.badge.is_visible:
+            self._sync_tray_visibility(False)
         self._sync_badge_position_ui()
 
         saved_custom_img = str(self.settings.value("card_custom_image", "") or "").strip()
@@ -2039,17 +2046,12 @@ class Dashboard(QMainWindow):
         # Notifications are triggered only by a successful query, never history.
         if event["connected"] and display_pct is not None:
             if self.alert_enabled.isChecked() and display_pct <= self.threshold.value():
-                if not self.warned and self.tray.isVisible():
+                if not self.warned:
                     if est is not None and est.percent_est is not None:
                         warn_body = f"电压估算电量 {display_pct}%（固件原报 {pct}%），请留意充电。"
                     else:
                         warn_body = f"当前电量 {display_pct}%（固件原报），请留意充电。"
-                    self.tray.showMessage(
-                        "ATK 鼠标低电量",
-                        warn_body,
-                        QSystemTrayIcon.MessageIcon.Warning,
-                        4000,
-                    )
+                    self._show_low_battery_notice(warn_body)
                 self.warned = True
             elif display_pct > self.threshold.value():
                 self.warned = False
@@ -2545,9 +2547,30 @@ class Dashboard(QMainWindow):
             self.taskbar_pill.blockSignals(True)
             self.taskbar_pill.setChecked(enabled)
             self.taskbar_pill.blockSignals(False)
-        if getattr(self, "badge", None) is not None:
-            self.badge.set_enabled(enabled)
+        self._apply_badge_visibility()
         self._sync_badge_position_ui()
+
+    def _sync_tray_visibility(self, badge_visible: bool):
+        if badge_visible or self.allow_quit:
+            self.tray.hide()
+        elif QApplication.platformName() == "windows" or QSystemTrayIcon.isSystemTrayAvailable():
+            self.tray.show()
+
+    def _apply_badge_visibility(self):
+        if self.badge is not None:
+            self.badge.set_enabled(self.badge_action.isChecked() and not self._tray_notice_timer.isActive())
+
+    def _show_low_battery_notice(self, message: str):
+        if not self.tray.isVisible() and not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        timeout_ms = 4000
+        if self.badge is not None and self.badge_action.isChecked():
+            # Qt sends the native notification through a registered tray icon.
+            self._tray_notice_timer.start(timeout_ms)
+            self._apply_badge_visibility()
+        self.tray.showMessage(
+            "ATK 鼠标低电量", message, QSystemTrayIcon.MessageIcon.Warning, timeout_ms
+        )
 
     def _load_badge_position_settings(self) -> tuple[str, int | None]:
         mode = str(self.settings.value("badge_position_mode", "auto") or "auto").strip().lower()
@@ -2695,6 +2718,7 @@ class Dashboard(QMainWindow):
             self._dev_notify_handle = None
 
     def _cleanup_badge(self):
+        self._tray_notice_timer.stop()
         self._stop_replug_timers()
         self._unregister_hid_device_notification()
         if getattr(self, "badge", None) is not None:
@@ -2744,7 +2768,7 @@ class Dashboard(QMainWindow):
         self.update_clock()
 
     def closeEvent(self, event):
-        if not self.allow_quit and (self.tray.isVisible() or getattr(self, "badge", None) is not None):
+        if not self.allow_quit and (self.tray.isVisible() or (self.badge is not None and self.badge.is_visible)):
             self.hide()
             event.ignore()
         elif self.worker and self.worker.isRunning():

@@ -1,6 +1,6 @@
 # ATK-Pulse
 
-**ATK / VXE / VGN 离线鼠标电量与电压监测工具（V0.8.7 · 鸢尾温室 UI）**
+**ATK / VXE / VGN 离线鼠标电量与电压监测工具（V0.8.8 · 鸢尾温室 UI）**
 **作者**：[Liebe Kiana (@liaman-li)](https://github.com/liaman-li/ATK-Pulse)
 
 [![CI](https://github.com/liaman-li/ATK-Pulse/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/liaman-li/ATK-Pulse/actions/workflows/ci.yml?query=branch%3Amain)
@@ -34,6 +34,7 @@
    - 总览右侧提供 `24h / 7天 / 本周期` 与 `电量 / 电压` 快捷切换，按视图识别采集空档并绘制「休眠」间隙带。
    - 历史趋势页支持 `最近 1 小时 / 24 小时 / 7 天 / 30 天 / 全部记录`、虚线「固件对照」、自适应「Y 轴自动缩放」，以及安全不落盘覆盖原始 CSV 的导出功能。
 3. **Win11 任务栏无侵入直显 + 托盘驻留**
+   - 任务栏贴片显示时隐藏托盘图标。关闭直显或贴片暂时无法显示时恢复托盘入口。低电系统通知期间短暂切换到托盘。
    - 在系统通知区折叠箭头左侧直接显示电压估算百分比，支持深浅任务栏自适应、全屏隐藏、顶栏/托盘/偏好设置三端联动开关与异常安全降级；支持贴片右键「解锁拖动位置 / 锁定位置 / 恢复默认位置」沿任务栏自由水平拖动（自动垂直居中与边界防出界钳制），以及在「偏好设置」中进行水平偏移微调。
 4. **1% 精细电压估算与全系生态只读架构**
    - **已标定机型 1% 估算**：基于 Cycle 1 实测标定的 15 点分段 LUT + 压降门控滤波 + 无线单调防抖（`ATK F1 V2 Ultimate`）；**未实机标定机型保守显示固件原报并在后台静默记录原始电压**（仅记录含真实电压字段的 `CompX` 协议，`BITMOUSE (nordic54)` 与 `EVISION Nearlink` 64B 协议无电压字段，电压保持 `None`）。
@@ -61,12 +62,12 @@
 
 ### 方式 A · 普通玩家推荐（Releases 绿色免安装版）
 1. 前往本仓库 [GitHub Releases](https://github.com/liaman-li/ATK-Pulse/releases) 下载 Windows 便携 ZIP 和同版本的 `SHA256SUMS.txt`。
-2. 在 ZIP 所在目录校验下载文件。
-   - 在 PowerShell 运行 `Get-FileHash -Algorithm SHA256 .\ATK-Pulse-V0.8.7-win64.zip`，将 `Hash` 与 `SHA256SUMS.txt` 中对应文件的摘要对照。
+2. 在 ZIP 所在目录校验下载文件。以下以 V0.8.8 为例，其他版本请使用实际下载的 ZIP 文件名和标签。
+   - 在 PowerShell 运行 `Get-FileHash -Algorithm SHA256 .\ATK-Pulse-V0.8.8-win64.zip`，将 `Hash` 与 `SHA256SUMS.txt` 中对应文件的摘要对照。
    - 使用 GitHub CLI 运行以下命令，校验构建来源与发布标签。
 
      ```powershell
-     gh attestation verify ATK-Pulse-V0.8.7-win64.zip --repo liaman-li/ATK-Pulse --signer-workflow liaman-li/ATK-Pulse/.github/workflows/release.yml --source-ref refs/tags/v0.8.7
+     gh attestation verify ATK-Pulse-V0.8.8-win64.zip --repo liaman-li/ATK-Pulse --signer-workflow liaman-li/ATK-Pulse/.github/workflows/release.yml --source-ref refs/tags/v0.8.8
      ```
 
 3. 完整解压，双击 `ATK-Pulse\ATK-Pulse.exe`。首次启动、托盘操作和记录导出见随包分发的[使用说明](使用说明.txt)。

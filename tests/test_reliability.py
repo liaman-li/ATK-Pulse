@@ -834,9 +834,12 @@ class TaskbarBadgeTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertTrue(b.degraded)
         # Dashboard stays healthy if TaskbarBadge raises during startup, and setting persists
-        with patch('dashboard.read_samples',return_value=[]), patch('dashboard.TaskbarBadge.start',return_value=False):
+        with patch('dashboard.read_samples',return_value=[]), \
+             patch('dashboard.TaskbarBadge.start',return_value=False), \
+             patch('dashboard.QSystemTrayIcon.isSystemTrayAvailable',return_value=True):
             w=Dashboard(start_worker=False)
             self.addCleanup(lambda:(w.tray.hide(),w._cleanup_badge(),w.deleteLater()))
+            self.assertTrue(w.tray.isVisible())
             self.assertTrue(w.badge_action.isChecked())
             w.badge_action.setChecked(False)
             APP.processEvents()
@@ -844,6 +847,74 @@ class TaskbarBadgeTests(unittest.TestCase):
             w.badge_action.setChecked(True)
             APP.processEvents()
             self.assertEqual(str(w.settings.value('taskbar_badge')).lower(),'true')
+
+    def test_tray_and_visible_badge_are_mutually_exclusive(self):
+        import taskbar_badge
+        from dashboard import Dashboard
+
+        geometry = {
+            'tray_hwnd': 0,
+            'tray_rect': (0, 1380, 2560, 1440),
+            'notify_rect': (2200, 1380, 2560, 1440),
+            'rebar_rect': (1143, 1380, 1308, 1440),
+            'dpi': 120,
+            'mon_rect': (0, 0, 2560, 1440),
+            'fg_rect': (0, 0, 1000, 800),
+            'fg_class': 'Notepad',
+            'quns_state': 1,
+        }
+        with tempfile.TemporaryDirectory(dir=TEST_ROOT) as tmp, \
+             patch('dashboard.read_samples', return_value=[]), \
+             patch('dashboard.QSettings', QSettings), \
+             patch('dashboard.QSystemTrayIcon.isSystemTrayAvailable', return_value=True), \
+             patch.object(taskbar_badge.TaskbarBadge, '_probe_taskbar_geometry', return_value=None) as probe:
+            w = Dashboard(start_worker=False, settings_path=Path(tmp) / 'settings.ini')
+            self.addCleanup(lambda: (w.tray.hide(), w._cleanup_badge(), w.deleteLater()))
+            self.assertTrue(w.tray.isVisible())
+            self.assertFalse(w.badge.is_visible)
+
+            probe.return_value = geometry
+            set_window_pos = taskbar_badge._user32.SetWindowPos
+
+            def show_after_hiding_tray(*args):
+                self.assertFalse(w.tray.isVisible())
+                return set_window_pos(*args)
+
+            with patch.object(taskbar_badge._user32, 'SetWindowPos', side_effect=show_after_hiding_tray) as show:
+                w.badge.sync()
+                self.assertTrue(show.called)
+            self.assertTrue(w.badge.is_visible)
+            self.assertFalse(w.tray.isVisible())
+
+            with patch.object(w.tray, 'showMessage') as message:
+                w._show_low_battery_notice('电量低')
+                message.assert_called_once()
+                self.assertFalse(w.badge.is_visible)
+                self.assertTrue(w.tray.isVisible())
+                self.assertTrue(w.badge_action.isChecked())
+                w._tray_notice_timer.stop()
+                w._tray_notice_timer.timeout.emit()
+            self.assertTrue(w.badge.is_visible)
+            self.assertFalse(w.tray.isVisible())
+
+            w.badge_action.setChecked(False)
+            self.assertFalse(w.badge.is_visible)
+            self.assertTrue(w.tray.isVisible())
+            w.badge_action.setChecked(True)
+            self.assertTrue(w.badge.is_visible)
+            self.assertFalse(w.tray.isVisible())
+
+            probe.return_value = dict(geometry, quns_state=3)
+            w.badge.sync()
+            self.assertFalse(w.badge.is_visible)
+            self.assertTrue(w.tray.isVisible())
+
+            probe.return_value = geometry
+            with patch.object(taskbar_badge._user32, 'SetWindowPos', return_value=0):
+                w.badge.sync()
+            self.assertTrue(w.badge.degraded)
+            self.assertFalse(w.badge.is_visible)
+            self.assertTrue(w.tray.isVisible())
 
     def test_win32_layered_window_present_and_sync(self):
         from taskbar_badge import TaskbarBadge
@@ -1332,9 +1403,10 @@ class PackagedSmokeTests(unittest.TestCase):
         from dashboard import SMOKE_MUTEX_NAME, singleton
 
         normal_lock = singleton()
-        self.assertIsNotNone(normal_lock)
-        kernel, handle = normal_lock
-        self.addCleanup(kernel.CloseHandle, handle)
+        # None means a running instance already holds the normal mutex.
+        if normal_lock is not None:
+            kernel, handle = normal_lock
+            self.addCleanup(kernel.CloseHandle, handle)
         with tempfile.TemporaryDirectory(dir=TEST_ROOT) as tmp:
             root = Path(tmp)
             png = root / "smoke.png"
