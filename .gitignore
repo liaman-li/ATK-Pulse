@@ -14,6 +14,9 @@ venv/
 ENV/
 
 # Local test artifacts, logs, research & backups
+/target/
+/reports/
+/records/
 analysis_reports/
 backup_v*/
 catalog_research/
