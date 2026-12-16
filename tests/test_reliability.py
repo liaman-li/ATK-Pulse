@@ -34,7 +34,8 @@ from protocols import (
     make_device_uid,
     resolve_binding,
 )
-from research import analyze, chart_break
+from protocols.types import DeviceLink
+from research import analyze, chart_break, compute_cycle_metrics
 
 APP = QApplication.instance() or QApplication([])
 TEST_ROOT = Path(os.environ.get('ATK_TEST_TMP', str(Path(__file__).resolve().parents[1] / '.test-temp')))
@@ -71,6 +72,143 @@ def event(q='test-1', mode='auto', success=True):
                 voltage_mv=4272 if success else None, voltage_raw=4272 if success else None,
                 voltage_validation='candidate_in_range', charging=None, charging_state='unknown',
                 elapsed_ms=1.0, name=MODEL.display_name, device_id='fake', status_byte=2, link_byte=0)
+
+class DeviceLinkTests(unittest.TestCase):
+    model = "atk_f1_v2_ultimate"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(dir=TEST_ROOT)
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.bindings = BindingStore(self.root / "bindings.json")
+        self.wired = collection(path=b"paired-usb", product_id=0x11E4, serial_number="pair-usb")
+        self.wireless = collection(path=b"paired-radio", serial_number="pair-radio")
+        self.usb_uid = make_device_uid(0x373B, 0x11E4, "pair-usb", b"paired-usb")[0]
+        self.radio_uid, basis = make_device_uid(0x373B, 0x11D9, "pair-radio", b"paired-radio")
+        self.bindings.set_binding(device_uid=self.radio_uid, vid_pid="373B:11D9", selected_model_id=self.model,
+                                  identity_basis=basis)
+        self.link = DeviceLink(self.usb_uid, self.model, self.radio_uid, self.model)
+
+    def test_paired_usb_wins_and_falls_back_to_only_its_receiver(self):
+        devices = [self.wired, self.wireless]
+        opened = []
+        broken_usb = False
+
+        class HidDevice:
+            command = None
+
+            def open_path(device, path):
+                device.path = path
+                opened.append(path)
+
+            def write(device, message):
+                if broken_usb and device.path == b"paired-usb":
+                    raise OSError("disconnected during write")
+                device.command = message[1]
+                return len(message)
+
+            def read(device, _length, timeout_ms=0):
+                if device.command == 0x04:
+                    return packet(percent=80, voltage=4160)
+                if device.command == 0x10:
+                    reply = [8, 0x10, 0, 0, 0, 2, 1, 8, *([0] * 9)]
+                    reply[-1] = (0x55 - sum(reply)) % 256
+                    return reply
+                return []
+
+            def close(device):
+                pass
+
+        transport = HidTransport(enumerate_fn=lambda: devices, device_factory=HidDevice,
+                                 caps_probe=lambda _path: (17, 17))
+        query = TargetQuery(transport=transport, binding_store=self.bindings,
+                            legacy_history_probe=lambda: False, guard=lambda *_: nullcontext())
+        self.assertEqual(query("unlinked", "auto", threading.Event())["device_uid"], self.radio_uid)
+        self.bindings.set_link(self.link)
+        opened.clear()
+        self.assertEqual(query("usb", "auto", threading.Event())["device_uid"], self.usb_uid)
+        self.assertEqual(opened, [b"paired-usb"])
+        devices.remove(self.wired)
+        self.assertEqual(query("unplugged", "auto", threading.Event())["device_uid"], self.radio_uid)
+        devices.append(self.wired)
+        self.assertEqual(query("replugged", "auto", threading.Event())["device_uid"], self.usb_uid)
+
+        broken_usb = True
+        opened.clear()
+        recovered = query("unstable-usb", "auto", threading.Event())
+        self.assertTrue(recovered["connected"])
+        self.assertEqual(recovered["device_uid"], self.radio_uid)
+        self.assertEqual(recovered["link_mode"], "wireless_dongle")
+        self.assertEqual(opened, [b"paired-usb", b"paired-radio"])
+        devices.remove(self.wireless)
+        other = collection(path=b"other-radio", product_id=0x101B, serial_number="other-radio")
+        devices.append(other)
+        opened.clear()
+        self.assertEqual(query("only-unrelated-radio", "auto", threading.Event())["outcome"], "write_error")
+        self.assertEqual(opened, [b"paired-usb"])
+
+    def test_link_is_one_to_one_and_model_reassignment_revokes_it(self):
+        self.bindings.set_link(self.link)
+        self.assertEqual(BindingStore(self.bindings.path).load_links()[self.radio_uid], self.link)
+        with self.assertRaises(ValueError):
+            self.bindings.set_link(DeviceLink("different-usb", self.model, self.radio_uid, self.model))
+        self.bindings.set_binding(device_uid=self.radio_uid, vid_pid="373B:11D9",
+                                  selected_model_id="atk_a9_ultimate", identity_basis="receiver_serial_hash")
+        self.assertEqual(self.bindings.load_links(), {})
+        self.assertEqual(self.bindings.get(self.radio_uid).selected_model_id, "atk_a9_ultimate")
+
+    def test_dashboard_link_and_undo_keep_original_history_and_distinct_same_model(self):
+        from dashboard import Dashboard
+        from PySide6.QtWidgets import QMessageBox
+        csv_path = self.root / "battery_samples.v2.csv"
+        now = datetime.now().astimezone()
+        unrelated = "373b:11e4:another-f1"
+        with patch.object(store, "APP_DIR", self.root), \
+             patch.object(store, "SAMPLES_V2_PATH", csv_path), \
+             patch("dashboard.BINDINGS_PATH", self.bindings.path), \
+             patch("dashboard.TaskbarBadge.start", return_value=False):
+            for offset, (uid, role, percent, mv, mid) in enumerate((
+                (self.radio_uid, "wireless_dongle", 55, 3960, self.model),
+                (self.usb_uid, "wired_usb", 90, 4255, self.model),
+                (self.usb_uid, "wired_usb", 85, 4200, self.model),
+                (unrelated, "wired_usb", 20, 3750, self.model),
+                (self.radio_uid, "wireless_dongle", 40, 3820, "other-model"),
+                (self.radio_uid, "wireless_dongle", 80, 4160, self.model),
+            )):
+                sample = event(f"sample-{offset}")
+                sample.update(device_uid=uid, model_id=mid, link_mode=role, percent=percent, voltage_mv=mv,
+                              voltage_raw=mv, at=now - timedelta(minutes=30 - offset * 5))
+                store.write_sample(sample)
+            original = csv_path.read_bytes()
+            window = Dashboard(start_worker=False)
+            self.addCleanup(lambda: (window.tray.hide(), window._cleanup_badge(), window.deleteLater()))
+            window.active_device_uid = self.usb_uid
+            self.assertEqual(window.device_selector.count(), 3)
+            with patch.object(window, "_choose_link_endpoint", side_effect=[self.usb_uid, self.radio_uid]), \
+                 patch("dashboard.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes):
+                window._change_device_link()
+            self.assertEqual(window.device_selector.count(), 2)
+            self.assertEqual(window.device_selector.currentData(), self.usb_uid)
+            self.assertEqual(window.btn_link_device.text(), "取消连接关联")
+            rows = store.read_samples(device_link=self.link)
+            self.assertEqual([r["query_id"] for r in rows], ["sample-0", "sample-1", "sample-2", "sample-5"])
+            self.assertEqual({r["device_uid"] for r in rows}, {self.usb_uid, self.radio_uid})
+            self.assertEqual(compute_cycle_metrics(rows).cycle_start, rows[0]["ts"])
+            self.assertEqual(window.table.rowCount(), 4)
+            for uid, role in ((self.radio_uid, "wireless_dongle"), (self.usb_uid, "wired_usb")):
+                sample = event(f"live-{role}")
+                sample.update(device_uid=uid, model_id=self.model, link_mode=role,
+                              lut_profile_id="atk_f1_v2_ultimate_cycle1_v1", last_success=sample.copy())
+                window.on_result(sample)
+                self.assertEqual(window.device_selector.count(), 2)
+                self.assertEqual(window.device_selector.currentData(), self.usb_uid)
+                self.assertEqual(window.table.rowCount(), 4)
+            with patch("dashboard.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes):
+                window._change_device_link()
+            self.assertEqual(window.device_selector.count(), 3)
+            self.assertEqual(window.table.rowCount(), 2)
+            self.assertEqual(csv_path.read_bytes(), original)
+
 
 class TransportTests(unittest.TestCase):
     def parse(self, response):
@@ -568,6 +706,101 @@ class ResearchAndUiTests(unittest.TestCase):
             self.assertTrue(window.refresh_button.isEnabled())
 
 class VoltageSocTests(unittest.TestCase):
+    def test_charge_rise_held_across_handover_until_full_and_cycle_starts_once(self):
+        from voltage_soc import ATK_F1_V2_ULTIMATE_PROFILE, create_estimator, estimate_series
+
+        now = datetime.now().astimezone()
+        readings = [
+            (0, 40, 3840, 0, "radio"), (5, 65, 3995, 1, "radio"),
+            (10, 70, 4081, 1, "usb"), (48, 95, 4358, 1, "usb"),
+            (53, 100, 4299, 1, "usb"), (58, 100, 4344, 1, "usb"),
+            (63, 100, 4331, 0, "radio"), (64, 95, 4358, 1, "usb"), (69, 100, 4340, 1, "usb"),
+        ]
+        rows = [dict(ts=now + timedelta(minutes=t), percent=pct, mv=mv, link_byte=link,
+                     device_uid=uid, profile_uid="mouse") for t, pct, mv, link, uid in readings]
+        history, _ = estimate_series(rows)
+        live = create_estimator(ATK_F1_V2_ULTIMATE_PROFILE.profile_id)
+        estimates = [live.step(r["mv"], percent_reported=r["percent"], link_byte=r["link_byte"], at=r["ts"])
+                     for r in rows]
+        self.assertEqual([r["display_percent"] for r in history], [41, 41, 41, 41, 41, 100, 100, 99, 100])
+        self.assertEqual([r["display_percent"] for r in history], [estimate.percent_est for estimate in estimates])
+        self.assertEqual([r["charge_held"] for r in history], [False, True, True, True, True, False, False, False, False])
+        self.assertEqual([(r["percent"], r["mv"]) for r in history], [(r["percent"], r["mv"]) for r in rows])
+        self.assertEqual(compute_cycle_metrics(history[:5]).cycle_start, rows[0]["ts"])
+        for cutoff in range(6, len(rows) + 1):
+            self.assertEqual(compute_cycle_metrics(history[:cutoff]).cycle_start, rows[5]["ts"])
+
+    def test_partial_charge_requires_settling_and_a_retained_gain(self):
+        from voltage_soc import estimate_series
+
+        now = datetime.now().astimezone()
+        for settled_mv, settled_percent, starts_cycle in [(3990, 59, False), (4110, 73, True)]:
+            with self.subTest(settled_mv=settled_mv):
+                readings = [
+                    (0, 65, 3981, 0), (1, 75, 4095, 1), (8, 80, 4176, 1),
+                    (8.25, 70, 4058, 0), (9, 75, 4105, 1), (10, 70, 4058, 0),
+                    (11, 75, None, 0), (20, 72, settled_mv, 0), (20.1, 72, settled_mv, 0),
+                    (25, 72, settled_mv, 0),
+                ]
+                rows = [dict(ts=now + timedelta(minutes=t), percent=pct, mv=mv, link_byte=link)
+                        for t, pct, mv, link in readings]
+                history, _ = estimate_series(rows)
+                self.assertEqual([r["display_percent"] for r in history[:-1]], [58] * 9)
+                self.assertIsNone(history[6]["mv"])
+                self.assertFalse(history[-1]["charge_held"])
+                self.assertEqual(history[-1]["display_percent"], settled_percent)
+                self.assertEqual(compute_cycle_metrics(history[:-1]).cycle_start, now)
+                expected_start = rows[-1]["ts"] if starts_cycle else now
+                self.assertEqual(compute_cycle_metrics(history).cycle_start, expected_start)
+
+    def test_dashboard_restores_held_estimate_from_paired_history(self):
+        from dashboard import Dashboard
+        from voltage_soc import ATK_F1_V2_ULTIMATE_PROFILE
+
+        now = datetime.now().astimezone()
+        profile = ATK_F1_V2_ULTIMATE_PROFILE
+        link = DeviceLink("usb-test", profile.model_id, "radio-test", profile.model_id)
+        with tempfile.TemporaryDirectory(dir=TEST_ROOT) as tmp:
+            root = Path(tmp)
+            bindings_path = root / "bindings.json"
+            samples_path = root / "battery_samples.v2.csv"
+            BindingStore(bindings_path).set_link(link)
+            with patch.object(store, "APP_DIR", root), patch.object(store, "SAMPLES_V2_PATH", samples_path), \
+                 patch("dashboard.BINDINGS_PATH", bindings_path), patch("dashboard.TaskbarBadge.start", return_value=False):
+                samples = []
+                for i, (uid, pct, mv, link_byte) in enumerate([
+                    (link.wireless_uid, 25, 3750, 0), (link.wireless_uid, 55, 3895, 1),
+                    (link.wired_uid, 65, 4040, 1), (link.wired_uid, 100, 4344, 1),
+                ]):
+                    sample = event(f"charge-{i}")
+                    at = now + timedelta(minutes=5 * i)
+                    sample.update(at=at, completed_at=at, device_uid=uid, model_id=profile.model_id,
+                                  lut_profile_id=profile.profile_id, percent=pct, voltage_mv=mv, voltage_raw=mv,
+                                  link_mode="wired_usb" if uid == link.wired_uid else "wireless_dongle",
+                                  link_byte=link_byte)
+                    sample["last_success"] = sample.copy()
+                    samples.append(sample)
+                for sample in samples[:3]:
+                    store.write_sample(sample)
+                window = Dashboard(start_worker=False)
+                self.addCleanup(lambda: (window.tray.hide(), window._cleanup_badge(), window.deleteLater()))
+                window.alert_enabled.setChecked(True)
+                window.threshold.setValue(30)
+                original = samples_path.read_bytes()
+                with patch.object(window, "_show_low_battery_notice") as alert:
+                    window.on_result(samples[2])
+                    alert.assert_not_called()
+                self.assertEqual(samples_path.read_bytes(), original)
+                self.assertEqual(window.device_selector.count(), 1)
+                self.assertEqual(window.main_pct.text(), "20%")
+                self.assertEqual(window.main_voltage.text(), "4.040 V")
+                self.assertIn("估算暂缓", window.tray.toolTip())
+                store.write_sample(samples[3])
+                window.on_result(samples[3])
+                self.assertEqual(window.main_pct.text(), "100%")
+                self.assertEqual(window._last_cycle_metrics.cycle_start.timestamp(),
+                                 int(samples[3]["at"].timestamp() * 1000) / 1000)
+
     def test_full_endpoint_live_and_history(self):
         from voltage_soc import ATK_F1_V2_ULTIMATE_PROFILE, create_estimator, estimate_series
         profile_id = ATK_F1_V2_ULTIMATE_PROFILE.profile_id

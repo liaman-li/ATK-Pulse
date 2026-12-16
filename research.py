@@ -19,10 +19,18 @@ DEFAULTS = Thresholds()
 
 def comparable(previous, current):
     # Unknown legacy identity is explicitly uncertain, never a confirmed match.
-    u_prev = previous.get("device_uid") or previous.get("device_id")
-    u_curr = current.get("device_uid") or current.get("device_id")
+    u_prev = previous.get("profile_uid") or previous.get("device_uid") or previous.get("device_id")
+    u_curr = current.get("profile_uid") or current.get("device_uid") or current.get("device_id")
     if u_prev and u_curr and u_prev != u_curr:
         return False
+    return True
+
+
+def _comparable_for_charge(previous, current):
+    if not comparable(previous, current):
+        return False
+    if previous.get("profile_uid") and current.get("profile_uid"):
+        return previous.get("device_uid") == current.get("device_uid")
     return True
 
 def analyze(rows, thresholds=DEFAULTS):
@@ -123,13 +131,29 @@ def compute_cycle_metrics(rows, estimates=None, thresholds=DEFAULTS, min_recharg
             pcts.append(int(r.get("display_percent", r["percent"])))
 
     cycle_idx = 0
+    cycle_low = pcts[0]
     i = 1
     while i < len(rows):
         a, b = rows[i - 1], rows[i]
-        if comparable(a, b) and (pcts[i] - pcts[i - 1]) >= min_recharge_jump:
+        if b.get("charge_tracked"):
+            if not comparable(a, b):
+                cycle_low = pcts[i]
+            elif not b.get("charge_held") and b.get("percent_est") is not None:
+                # A qualified full reading can follow an interface handover. A partial
+                # recharge is only ready once the estimator has observed settling.
+                full = b.get("full_qualified") and pcts[i] - cycle_low >= min_recharge_jump
+                partial = a.get("charge_held") and pcts[i] - pcts[i - 1] >= min_recharge_jump
+                if full or partial:
+                    cycle_idx = i
+                    cycle_low = pcts[i]
+                else:
+                    cycle_low = min(cycle_low, pcts[i])
+            i += 1
+            continue
+        if _comparable_for_charge(a, b) and (pcts[i] - pcts[i - 1]) >= min_recharge_jump:
             # Advance across rising/plateau charge steps to the recharge peak.
             peak = i
-            while peak + 1 < len(rows) and comparable(rows[peak], rows[peak + 1]):
+            while peak + 1 < len(rows) and _comparable_for_charge(rows[peak], rows[peak + 1]):
                 next_pct = pcts[peak + 1]
                 if next_pct >= pcts[peak] and (rows[peak + 1]["ts"] - rows[peak]["ts"]).total_seconds() <= 4 * 3600:
                     peak += 1

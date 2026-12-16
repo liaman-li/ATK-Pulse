@@ -75,6 +75,21 @@ class DeviceBinding:
 
 
 @dataclass(frozen=True)
+class DeviceLink:
+    wired_uid: str
+    wired_model_id: str
+    wireless_uid: str
+    wireless_model_id: str
+
+    def model_for(self, uid: str) -> str | None:
+        if uid == self.wired_uid:
+            return self.wired_model_id
+        if uid == self.wireless_uid:
+            return self.wireless_model_id
+        return None
+
+
+@dataclass(frozen=True)
 class ResolvedDevice:
     """Result of resolving a connected receiver against registry + user bindings."""
 

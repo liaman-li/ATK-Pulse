@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 import winreg
+from collections import Counter
 from dataclasses import asdict
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -23,7 +24,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QGridLayout,
-    QHBoxLayout, QHeaderView, QLabel, QMainWindow, QMenu, QMessageBox,
+    QHBoxLayout, QHeaderView, QInputDialog, QLabel, QMainWindow, QMenu, QMessageBox,
     QPushButton, QSizePolicy, QSpinBox, QStackedWidget, QSystemTrayIcon,
     QScrollArea, QLayout, QTableWidget, QTableWidgetItem, QToolTip,
     QVBoxLayout, QWidget,
@@ -43,6 +44,7 @@ from exporter import (
     export_redacted_diagnostic_zip,
 )
 from protocols import BindingStore, DeviceRegistry
+from protocols.types import DeviceLink
 from research import (
     adaptive_sleep_gap_s, analyze, chart_break, compute_cycle_metrics,
     compute_sleep_gaps, format_cycle_elapsed, format_daily_drain, format_relative_age,
@@ -259,6 +261,8 @@ class TrendChart(QWidget):
                 tags.append("恢复后首帧")
             if best_row.get("sag_pending"):
                 tags.append("压降门控过滤")
+            if best_row.get("charge_held"):
+                tags.append("估算暂缓")
             if tags:
                 tip += "\n标记：" + " / ".join(tags)
             QToolTip.showText(event.globalPosition().toPoint(), tip, self)
@@ -561,6 +565,8 @@ class Dashboard(QMainWindow):
         self.estimators: dict[str, VoltageSocEstimator | None] = {}
         self.registry = DeviceRegistry.load()
         self.binding_store = BindingStore(BINDINGS_PATH)
+        self._connection_profiles: dict[str, dict] = {}
+        self._connection_profiles_loaded = False
         self.active_device_uid: str | None = None
         self.active_lut_profile_id: str | None = ATK_F1_V2_ULTIMATE_PROFILE.profile_id
         self._pending_collision_event: dict | None = None
@@ -1331,8 +1337,11 @@ class Dashboard(QMainWindow):
         btn_folder.clicked.connect(self.open_history_folder)
         self.btn_diag_zip = tiny_button("导出脱敏诊断包 (ZIP)", primary=True)
         self.btn_diag_zip.clicked.connect(self.export_diagnostic_zip_action)
+        self.btn_link_device = tiny_button("关联有线与无线")
+        self.btn_link_device.clicked.connect(self._change_device_link)
         btn_grid2.addWidget(btn_folder)
         btn_grid2.addWidget(self.btn_diag_zip)
+        btn_grid2.addWidget(self.btn_link_device)
         btn_grid2.addStretch()
         cp_l.addLayout(btn_grid2)
         cp_l.addStretch()
@@ -1408,50 +1417,175 @@ class Dashboard(QMainWindow):
         self.home_auto_scale.blockSignals(False)
         self.refresh_history()
 
+    def _remember_connection(self, row: dict) -> None:
+        if row.get("source") in ("V0.1", "V0.2", "V0.2.1"):
+            return
+        uid = row.get("device_uid")
+        model_id = row.get("model_id")
+        link_mode = row.get("link_mode")
+        if uid and model_id and model_id != "unknown" and link_mode in ("wired_usb", "wireless_dongle"):
+            self._connection_profiles[uid] = {
+                "model_id": model_id,
+                "link_mode": link_mode,
+                "name": row.get("model_display_name") or row.get("model") or model_id,
+                "at": row.get("at") or row.get("ts"),
+            }
+
+    def _valid_device_link(self, uid: str | None, links: dict[str, DeviceLink]) -> DeviceLink | None:
+        link = links.get(uid) if uid else None
+        if link is not None:
+            for endpoint in (link.wired_uid, link.wireless_uid):
+                profile = self._connection_profiles.get(endpoint)
+                if profile is not None and profile["model_id"] != link.model_for(endpoint):
+                    return None
+        return link
+
+    def _linked_lut(self, link: DeviceLink) -> str | None:
+        wired = self.registry.get_model(link.wired_model_id)
+        wireless = self.registry.get_model(link.wireless_model_id)
+        if wired is not None and wireless is not None and wired.lut_profile_id == wireless.lut_profile_id:
+            return wired.lut_profile_id
+        return None
+
+    def _choose_link_endpoint(self, role: str, title: str, links: dict[str, DeviceLink]) -> str | None:
+        choices = {}
+        for uid, profile in self._connection_profiles.items():
+            if profile["link_mode"] != role or uid in links:
+                continue
+            at = profile["at"]
+            date = f" · {at:%m/%d %H:%M}" if isinstance(at, datetime) else ""
+            choices[f"{profile['name']}{date} · {uid[-12:]}"] = uid
+        if not choices:
+            QMessageBox.information(self, "没有可关联的档案", f"请先连接并成功读取一次{title}。")
+            return None
+        labels = list(choices)
+        default = next((i for i, label in enumerate(labels) if choices[label] == self.active_device_uid), 0)
+        label, accepted = QInputDialog.getItem(self, "关联同一只鼠标", f"选择{title}", labels, default, False)
+        return choices.get(label) if accepted else None
+
+    def _change_device_link(self) -> None:
+        links = self.binding_store.load_links()
+        uid = self.active_device_uid
+        if uid in links:
+            if QMessageBox.question(self, "取消连接关联", "将有线与无线的历史恢复为两个档案？") != QMessageBox.StandardButton.Yes:
+                return
+            try:
+                self.binding_store.remove_link(uid)
+            except OSError as exc:
+                QMessageBox.warning(self, "无法取消关联", str(exc))
+                return
+        else:
+            wired = self._choose_link_endpoint("wired_usb", "有线 USB 档案", links)
+            if wired is None:
+                return
+            wireless = self._choose_link_endpoint("wireless_dongle", "2.4G 无线档案", links)
+            if wireless is None:
+                return
+            names = [self._connection_profiles[endpoint]["name"] for endpoint in (wired, wireless)]
+            confirm = f"有线 USB：{names[0]}\n2.4G 无线：{names[1]}\n\n确认这两条记录来自同一只鼠标？"
+            if QMessageBox.question(self, "关联同一只鼠标", confirm) != QMessageBox.StandardButton.Yes:
+                return
+            link = DeviceLink(wired, self._connection_profiles[wired]["model_id"],
+                              wireless, self._connection_profiles[wireless]["model_id"])
+            try:
+                self.binding_store.set_link(link)
+            except (OSError, ValueError) as exc:
+                QMessageBox.warning(self, "无法保存关联", str(exc))
+                return
+            if uid not in (wired, wireless):
+                self.active_device_uid = wired
+        self.estimators.clear()
+        self._last_estimated_qid = self._last_estimate = None
+        self._refresh_device_selector(self.last_reading)
+        current = self.last_reading or {}
+        if current.get("device_uid") == self.active_device_uid:
+            self.active_lut_profile_id = current.get("lut_profile_id")
+        else:
+            profile = self._connection_profiles.get(self.active_device_uid, {})
+            model = self.registry.get_model(profile.get("model_id", ""))
+            self.active_lut_profile_id = model.lut_profile_id if model else None
+        self.refresh_history()
+        self.refresh()
+
     def _refresh_device_selector(self, event: dict | None = None):
         if not hasattr(self, "device_selector"):
             return
+        if not self._connection_profiles_loaded:
+            for row in read_samples(None):
+                self._remember_connection(row)
+            self._connection_profiles_loaded = True
+        if event and event.get("connected"):
+            self._remember_connection(event)
+        links = self.binding_store.load_links()
+        entries = {uid: profile["name"] for uid, profile in self._connection_profiles.items()}
+        for uid, binding in self.binding_store.load_all().items():
+            model = self.registry.get_model(binding.selected_model_id)
+            entries[uid] = model.display_name if model is not None else binding.selected_model_id
+        for uid, link in links.items():
+            if self._valid_device_link(uid, links) is not None:
+                model = self.registry.get_model(link.wired_model_id)
+                entries.setdefault(uid, model.display_name if model else link.wired_model_id)
+        if event and event.get("outcome") != "protocol_pending_capture":
+            uid = event.get("device_uid") or event.get("device_id")
+            if uid and uid != "__default__":
+                entries.setdefault(uid, event.get("model_display_name") or event.get("name") or "未检测到已适配设备")
+
         self.device_selector.blockSignals(True)
         self.device_selector.clear()
         seen_uids: set[str] = set()
-        for b in self.binding_store.load_all().values():
-            m = self.registry.get_model(b.selected_model_id)
-            name = m.display_name if m is not None else b.selected_model_id
-            self.device_selector.addItem(name, b.device_uid)
-            seen_uids.add(b.device_uid)
-        if event:
-            uid = event.get("device_uid") or event.get("device_id")
-            if uid and uid not in seen_uids and uid not in ("__default__",):
-                name = event.get("model_display_name") or event.get("name") or "未检测到已适配设备"
-                self.device_selector.addItem(name, uid)
-                seen_uids.add(uid)
+        name_counts = Counter(entries.values())
+        for uid, name in entries.items():
+            link = self._valid_device_link(uid, links)
+            key = link.wired_uid if link else uid
+            if key in seen_uids:
+                continue
+            if link is not None:
+                name = entries.get(link.wired_uid, name)
+            elif name_counts[name] > 1:
+                role = self._connection_profiles.get(uid, {}).get("link_mode")
+                if role == "wired_usb":
+                    name += " · 有线"
+                elif role == "wireless_dongle":
+                    name += " · 无线"
+            self.device_selector.addItem(name, key)
+            seen_uids.add(key)
         if self.device_selector.count() == 0:
             self.device_selector.addItem("未检测到已适配设备", "__default__")
         if self.active_device_uid:
-            idx = self.device_selector.findData(self.active_device_uid)
+            link = self._valid_device_link(self.active_device_uid, links)
+            idx = self.device_selector.findData(link.wired_uid if link else self.active_device_uid)
             if idx >= 0:
                 self.device_selector.setCurrentIndex(idx)
+        elif seen_uids:
+            uid = self.device_selector.currentData()
+            if self._valid_device_link(uid, links) is not None:
+                self.active_device_uid = uid
         self.device_selector.blockSignals(False)
+        self.btn_link_device.setText("取消连接关联" if self.active_device_uid in links else "关联有线与无线")
 
     def _on_device_selected(self, _idx: int):
         uid = self.device_selector.currentData()
         if not uid or uid == self.active_device_uid:
             return
         self.active_device_uid = uid
-        b = self.binding_store.get(uid)
-        if b is not None:
-            m = self.registry.get_model(b.selected_model_id)
+        binding = self.binding_store.get(uid)
+        profile = self._connection_profiles.get(uid)
+        model_id = binding.selected_model_id if binding else (profile or {}).get("model_id")
+        self.active_lut_profile_id = None
+        if model_id:
+            m = self.registry.get_model(model_id)
             if m is not None:
                 self.active_lut_profile_id = m.lut_profile_id
                 if (self.last_reading or {}).get("outcome") != "protocol_pending_capture":
                     self._apply_card_identity(
                         brand=m.brand,
                         model_name=m.display_name,
-                        vid_pid=b.vid_pid,
+                        vid_pid=binding.vid_pid if binding else ":".join(uid.split(":")[:2]).upper(),
                         protocol_family=m.protocol_family,
                         tier=m.verification_tier,
                         lut_id=m.lut_profile_id,
                     )
+        self.btn_link_device.setText("取消连接关联" if uid in self.binding_store.load_links() else "关联有线与无线")
         self.refresh_history()
 
     def _apply_card_identity(
@@ -1570,7 +1704,8 @@ class Dashboard(QMainWindow):
         if getattr(self, "worker", None):
             self.worker.set_interval(interval)
 
-    def _get_or_create_estimator(self, device_uid: str, lut_profile_id: str | None) -> VoltageSocEstimator | None:
+    def _get_or_create_estimator(self, device_uid: str, lut_profile_id: str | None,
+                                 link: DeviceLink | None, sample: dict | None) -> VoltageSocEstimator | None:
         if not lut_profile_id:
             self.estimators.pop(device_uid, None)
             return None
@@ -1579,6 +1714,11 @@ class Dashboard(QMainWindow):
         if est is None:
             est = create_estimator(lut_profile_id)
             if est is not None:
+                if est.hold_charge_rise and sample and sample.get("at") and device_uid != "__default__":
+                    rows = read_samples(device_link=link) if link else read_samples(device_uid=device_uid)
+                    prior = [row for row in rows if row["ts"] < sample["at"]
+                             and row.get("query_id") != sample.get("query_id")]
+                    estimate_series(prior, est)
                 self.estimators[key] = est
         return est
 
@@ -1620,7 +1760,7 @@ class Dashboard(QMainWindow):
             vid_pid=vid_pid,
             selected_model_id=selected_id,
             identity_basis=identity_basis,
-            include_legacy_v1_v01_v02=(selected_id == "atk_f1_v2_ultimate"),
+            include_legacy_v1_v01_v02=(selected_id == "atk_f1_v2_ultimate" and ev.get("link_mode") != "wired_usb"),
         )
         model = self.registry.get_model(selected_id)
         self.active_device_uid = dev_uid
@@ -1760,6 +1900,8 @@ class Dashboard(QMainWindow):
             dev_uid = last.get("device_uid") or last.get("device_id") or self.active_device_uid or "__default__"
         else:
             dev_uid = event.get("device_uid") or event.get("device_id") or "__default__"
+            if dev_uid == "__default__" and self._valid_device_link(self.active_device_uid, self.binding_store.load_links()):
+                dev_uid = self.active_device_uid
         if not is_pending:
             self.active_device_uid = dev_uid
         binding_state = event.get("binding_state", "unknown")
@@ -1788,6 +1930,16 @@ class Dashboard(QMainWindow):
             self.active_lut_profile_id = lut_pid
         self._update_collision_banner(event)
         self._refresh_device_selector(None if is_pending else event)
+        links = self.binding_store.load_links() if not is_pending else {}
+        link = self._valid_device_link(dev_uid, links)
+        if link is not None:
+            lut_pid = self._linked_lut(link)
+            self.active_lut_profile_id = lut_pid
+        if last is not None and not event["connected"]:
+            last_uid = last.get("device_uid") or last.get("device_id")
+            last_link = self._valid_device_link(last_uid, links)
+            if last_uid and last_uid != dev_uid and (link or last_link) and link != last_link:
+                last = None
 
         unreg = list(event.get("unregistered_ecosystem_vid_pids") or [])
         self._unregistered_ecosystem_vid_pids = unreg
@@ -1895,18 +2047,20 @@ class Dashboard(QMainWindow):
                 self.state_chip.setToolTip(self.refresh_status.text())
 
         pct, mv = (last["percent"], last["voltage_mv"]) if last else (None, None)
-        est_obj = self._get_or_create_estimator(dev_uid, lut_pid)
+        est_obj = self._get_or_create_estimator(link.wired_uid if link else dev_uid, lut_pid, link, last)
         if est_obj is None:
             est = None
             self._last_estimate = None
             if event["connected"]:
                 self._last_estimated_qid = event.get("query_id")
         elif event["connected"]:
-            est = est_obj.step(mv, link_byte=event.get("link_byte"), percent_reported=pct)
+            est = est_obj.step(mv, link_byte=event.get("link_byte"), percent_reported=pct, at=event.get("at"))
             self._last_estimate = est
             self._last_estimated_qid = event.get("query_id")
-        elif self._last_estimate is None and last is not None:
-            est = est_obj.step(mv, link_byte=last.get("link_byte"), percent_reported=pct)
+        elif last is None:
+            est = self._last_estimate = None
+        elif self._last_estimate is None:
+            est = est_obj.step(mv, link_byte=last.get("link_byte"), percent_reported=pct, at=last.get("at"))
             self._last_estimate = est
             self._last_estimated_qid = last.get("query_id")
         else:
@@ -1938,7 +2092,9 @@ class Dashboard(QMainWindow):
             self.badge_est_type.apply_kind("iris")
             self.badge_low_extrap.hide()
             sub_parts = [f"基于 ADC 电压 1% 估算 · 固件原报 {pct}%"]
-            if est.sag_pending:
+            if est.charge_held:
+                sub_parts.append("估算暂缓")
+            elif est.sag_pending:
                 sub_parts.append("压降待确认")
             self.main_pct_sub.setText(" · ".join(sub_parts))
             self.main_pct_caption.setText("ADC 1% 标定曲线" + (" · 压降门控保持" if est.sag_pending else ""))
@@ -1994,6 +2150,8 @@ class Dashboard(QMainWindow):
             ring_sub = "待适配"
         elif is_unmatched_no_history and unreg:
             ring_sub = "未收录设备"
+        elif est and est.charge_held:
+            ring_sub = "估算暂缓"
         elif est and est.extrapolated_low:
             ring_sub = "低段外推"
         elif est is None and pct is not None:
@@ -2043,8 +2201,8 @@ class Dashboard(QMainWindow):
                 tooltip_text=self.tray.toolTip(),
                 low_threshold=self.threshold.value(),
             )
-        # Notifications are triggered only by a successful query, never history.
-        if event["connected"] and display_pct is not None:
+        # Notifications require a fresh estimate from a successful query.
+        if event["connected"] and display_pct is not None and not (est and est.charge_held):
             if self.alert_enabled.isChecked() and display_pct <= self.threshold.value():
                 if not self.warned:
                     if est is not None and est.percent_est is not None:
@@ -2055,6 +2213,7 @@ class Dashboard(QMainWindow):
                 self.warned = True
             elif display_pct > self.threshold.value():
                 self.warned = False
+        if event["connected"] and display_pct is not None:
             if self._hidden_to_tray:
                 self._history_dirty = True
             else:
@@ -2085,13 +2244,20 @@ class Dashboard(QMainWindow):
     def refresh_history(self):
         is_pending = (self.last_reading or {}).get("outcome") == "protocol_pending_capture"
         dev_uid = self.active_device_uid
-        if dev_uid and dev_uid not in ("__default__", "fake"):
+        link = self._valid_device_link(dev_uid, self.binding_store.load_links())
+        if link is not None:
+            all_rows = read_samples(None, device_link=link)
+            lut_pid = self._linked_lut(link)
+        elif dev_uid and dev_uid not in ("__default__", "fake"):
             binding = self.binding_store.get(dev_uid)
+            connection = self._connection_profiles.get(dev_uid, {})
             include_legacy = (
                 bool(binding.include_legacy_v1_v01_v02)
                 if binding is not None
                 else (self.active_lut_profile_id == ATK_F1_V2_ULTIMATE_PROFILE.profile_id)
             )
+            if connection.get("link_mode") == "wired_usb":
+                include_legacy = False
             all_rows = read_samples(None, device_uid=dev_uid, include_legacy_f1=include_legacy)
             lut_pid = self.active_lut_profile_id
         else:
@@ -2109,6 +2275,8 @@ class Dashboard(QMainWindow):
                 sag_pending=last_row["sag_pending"],
                 extrapolated_low=last_row["extrapolated_low"],
                 fallback_used=last_row["fallback_used"],
+                charge_held=last_row["charge_held"],
+                full_qualified=last_row["full_qualified"],
             )
 
         home_source = [] if is_pending else enriched
@@ -2297,6 +2465,8 @@ class Dashboard(QMainWindow):
         model_title = self._current_display_model or MODEL
         if est is not None and est.percent_est is not None:
             head = f"电压估算 {est.percent_est}%" + ("（低段外推）" if est.extrapolated_low else "")
+            if est.charge_held:
+                head += "（估算暂缓）"
             mv_str = f"{mv / 1000:.3f} V ({mv} mV)" if mv is not None else "—"
             detail_line = f"原始电压 {mv_str} · 固件原报 {fw_pct}%"
         elif mv is not None:
@@ -2438,8 +2608,10 @@ class Dashboard(QMainWindow):
 
     def export_cycle_csv_action(self):
         dev_uid = self.active_device_uid
-        rows = read_samples(None, limit=None, device_uid=dev_uid if dev_uid not in ("__default__", "fake") else None)
-        enriched, _ = estimate_series(rows, lut_profile_id=self.active_lut_profile_id)
+        link = self._valid_device_link(dev_uid, self.binding_store.load_links())
+        rows = read_samples(None, limit=None, device_uid=dev_uid if dev_uid not in ("__default__", "fake") else None,
+                            device_link=link)
+        enriched, _ = estimate_series(rows, lut_profile_id=self._linked_lut(link) if link else self.active_lut_profile_id)
         cycle = compute_cycle_metrics(enriched)
         cycle_rows = cycle.cycle_rows if cycle is not None else enriched
         if not cycle_rows:

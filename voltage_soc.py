@@ -10,8 +10,13 @@ extrapolation pending low-battery hardware verification.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 
 LOW_EXTRAPOLATION_MV = 3722
+CHARGE_RISE_MV = 50
+CHARGE_RISE_WINDOW_S = 30 * 60
+CHARGE_SETTLE_WINDOW_S = 5 * 60
+CHARGE_SETTLE_TOLERANCE_MV = 20
 _UNSET = object()
 
 LUT_ANCHORS: tuple[tuple[int, int], ...] = (
@@ -46,6 +51,7 @@ class LutProfile:
     fast_unlock_mv: int = 25
     sustain_rise_mv: int = 15
     full_report_min_mv: int | None = None
+    hold_charge_rise: bool = False
 
 
 ATK_F1_V2_ULTIMATE_PROFILE = LutProfile(
@@ -55,6 +61,7 @@ ATK_F1_V2_ULTIMATE_PROFILE = LutProfile(
     low_extrapolation_mv=LOW_EXTRAPOLATION_MV,
     # Allow 13 mV below the lowest observed full report, at the 95% discharge anchor.
     full_report_min_mv=4300,
+    hold_charge_rise=True,
 )
 
 LUT_PROFILES: dict[str, LutProfile] = {
@@ -78,6 +85,8 @@ class SocEstimate:
     sag_pending: bool
     extrapolated_low: bool
     fallback_used: bool
+    charge_held: bool = False
+    full_qualified: bool = False
 
 
 def lut_mv_to_soc(
@@ -109,6 +118,7 @@ class VoltageSocEstimator:
         anchors: tuple[tuple[int, int], ...] = LUT_ANCHORS,
         low_extrapolation_mv: int | None = LOW_EXTRAPOLATION_MV,
         full_report_min_mv: int | None = None,
+        hold_charge_rise: bool = False,
     ) -> None:
         self.sag_gate_mv = sag_gate_mv
         self.sag_rebound_tol_mv = sag_rebound_tol_mv
@@ -117,9 +127,41 @@ class VoltageSocEstimator:
         self.anchors = anchors
         self.low_extrapolation_mv = low_extrapolation_mv
         self.full_report_min_mv = full_report_min_mv
+        self.hold_charge_rise = hold_charge_rise
         self.v_est: float | None = None
         self.pending_sag: float | None = None
         self.rise_streak: int = 0
+        self._last_sample: tuple[datetime, float, int] | None = None
+        self._held_percent: int | None = None
+        self._settling_sample: tuple[datetime, float] | None = None
+
+    def _display_during_recharge(self, at: datetime, voltage: float, percent: int,
+                                 link_byte: int | None, full_qualified: bool) -> int:
+        previous = self._last_sample
+        if full_qualified:
+            self._held_percent = None
+        elif self._held_percent is None and link_byte == 1 and previous is not None:
+            prev_at, prev_voltage, prev_percent = previous
+            if (0 < (at - prev_at).total_seconds() <= CHARGE_RISE_WINDOW_S
+                    and voltage - prev_voltage >= CHARGE_RISE_MV and prev_percent < 100):
+                self._held_percent = prev_percent
+
+        if self._held_percent is None or link_byte != 0:
+            self._settling_sample = None
+        elif self._settling_sample is None:
+            self._settling_sample = (at, voltage)
+        else:
+            settle_at, settle_voltage = self._settling_sample
+            elapsed = (at - settle_at).total_seconds()
+            if elapsed > CHARGE_RISE_WINDOW_S or abs(voltage - settle_voltage) > CHARGE_SETTLE_TOLERANCE_MV:
+                self._settling_sample = (at, voltage)
+            elif elapsed >= CHARGE_SETTLE_WINDOW_S:
+                self._held_percent = None
+                self._settling_sample = None
+
+        display = percent if self._held_percent is None else self._held_percent
+        self._last_sample = (at, voltage, display)
+        return display
 
     def step(
         self,
@@ -127,15 +169,18 @@ class VoltageSocEstimator:
         *,
         link_byte: int | None = None,
         percent_reported: int | None = None,
+        at: datetime | None = None,
     ) -> SocEstimate:
         """Advance state machine by one sample; missing voltage gracefully falls back."""
         if voltage_mv is None:
+            self._settling_sample = None
             return SocEstimate(
-                percent_est=None,
+                percent_est=self._held_percent,
                 v_est_mv=None,
                 sag_pending=False,
                 extrapolated_low=False,
-                fallback_used=True,
+                fallback_used=self._held_percent is None,
+                charge_held=self._held_percent is not None,
             )
 
         v = float(voltage_mv)
@@ -174,14 +219,18 @@ class VoltageSocEstimator:
         pct = max(0, min(100, round(lut_mv_to_soc(self.v_est, self.anchors))))
         # Qualify the display endpoint only. Keep the voltage filter independent
         # of the coarse firmware gauge so the next sample replays identically.
+        full_qualified = False
         if self.full_report_min_mv is not None and percent_reported is not None:
-            if percent_reported == 100 and min(v, self.v_est) >= self.full_report_min_mv:
+            full_qualified = percent_reported == 100 and min(v, self.v_est) >= self.full_report_min_mv
+            if full_qualified:
                 pct = 100
             else:
                 pct = min(pct, 99)
+        if self.hold_charge_rise and at is not None:
+            pct = self._display_during_recharge(at, v, pct, link_byte, full_qualified)
         extrap_low = (
             self.low_extrapolation_mv is not None
-            and self.v_est < self.low_extrapolation_mv
+            and self.v_est < self.low_extrapolation_mv and self._held_percent is None
         )
         return SocEstimate(
             percent_est=pct,
@@ -189,6 +238,8 @@ class VoltageSocEstimator:
             sag_pending=self.pending_sag is not None,
             extrapolated_low=extrap_low,
             fallback_used=False,
+            charge_held=self._held_percent is not None,
+            full_qualified=full_qualified,
         )
 
 
@@ -205,6 +256,7 @@ def create_estimator(profile_id: str | None) -> VoltageSocEstimator | None:
         anchors=profile.anchors,
         low_extrapolation_mv=profile.low_extrapolation_mv,
         full_report_min_mv=profile.full_report_min_mv,
+        hold_charge_rise=profile.hold_charge_rise,
     )
 
 
@@ -238,13 +290,17 @@ def estimate_series(
             out["fallback_used"] = True
             out["battery_source_mode"] = "firmware_reported"
         else:
-            res = est.step(row.get("mv"), link_byte=row.get("link_byte"), percent_reported=row["percent"])
+            res = est.step(row.get("mv"), link_byte=row.get("link_byte"), percent_reported=row["percent"],
+                           at=row.get("ts"))
             out["percent_est"] = res.percent_est
             out["display_percent"] = res.percent_est if res.percent_est is not None else row["percent"]
             out["v_est_mv"] = res.v_est_mv
             out["sag_pending"] = res.sag_pending
             out["extrapolated_low"] = res.extrapolated_low
             out["fallback_used"] = res.fallback_used
+            out["charge_tracked"] = est.hold_charge_rise
+            out["charge_held"] = res.charge_held
+            out["full_qualified"] = res.full_qualified
             out["battery_source_mode"] = (
                 "firmware_fallback_no_voltage" if res.fallback_used else "voltage_lut_1pct"
             )

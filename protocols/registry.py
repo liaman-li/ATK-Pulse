@@ -7,13 +7,14 @@ import hashlib
 import json
 import os
 from collections.abc import Iterable
+from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 
 from build_info import resource_path
 
 from .codecs import get_codec
-from .types import DeviceBinding, HidMatchRule, ModelEntry, PendingDeviceEntry, ReceiverEntry, ResolvedDevice
+from .types import DeviceBinding, DeviceLink, HidMatchRule, ModelEntry, PendingDeviceEntry, ReceiverEntry, ResolvedDevice
 
 DEFAULT_REGISTRY_PATH = Path(__file__).resolve().with_name("device_registry.json")
 
@@ -281,6 +282,57 @@ class BindingStore:
     def get(self, device_uid: str) -> DeviceBinding | None:
         return self.load_all().get(device_uid)
 
+    @property
+    def links_path(self) -> Path:
+        return self.path.with_name("device_links.json")
+
+    def load_links(self) -> dict[str, DeviceLink]:
+        """Index confirmed, disjoint pairs by both raw endpoint IDs."""
+        try:
+            raw = json.loads(self.links_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(raw, list):
+            return {}
+        links: dict[str, DeviceLink] = {}
+        for item in raw:
+            try:
+                link = DeviceLink(**item)
+            except TypeError:
+                continue
+            if (
+                not all(isinstance(value, str) and value for value in asdict(link).values())
+                or link.wired_uid == link.wireless_uid
+                or link.wired_uid in links
+                or link.wireless_uid in links
+            ):
+                continue
+            links[link.wired_uid] = links[link.wireless_uid] = link
+        return links
+
+    def _write_links(self, links: dict[str, DeviceLink]) -> None:
+        path = self.links_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = [asdict(link) for uid, link in links.items() if uid == link.wired_uid]
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        os.replace(tmp, path)
+
+    def set_link(self, link: DeviceLink) -> None:
+        links = self.load_links()
+        if link.wired_uid == link.wireless_uid or any(uid in links for uid in (link.wired_uid, link.wireless_uid)):
+            raise ValueError("Each connection can belong to only one device profile")
+        links[link.wired_uid] = links[link.wireless_uid] = link
+        self._write_links(links)
+
+    def remove_link(self, uid: str) -> None:
+        links = self.load_links()
+        if uid in links:
+            link = links[uid]
+            del links[link.wired_uid]
+            del links[link.wireless_uid]
+            self._write_links(links)
+
     def set_binding(
         self,
         *,
@@ -291,6 +343,9 @@ class BindingStore:
         include_legacy_v1_v01_v02: bool = False,
     ) -> DeviceBinding:
         bindings = self.load_all()
+        link = self.load_links().get(device_uid)
+        if link is not None and link.model_for(device_uid) != selected_model_id:
+            self.remove_link(device_uid)
         now_iso = datetime.now().astimezone().isoformat(timespec="seconds")
         binding = DeviceBinding(
             device_uid=device_uid,

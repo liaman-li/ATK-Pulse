@@ -102,20 +102,29 @@ class TargetQuery:
         self.guard = guard or device_guard
         self._cid_mid_cache: dict[tuple[str, str], tuple[int, int]] = {}
 
-    def _select_receiver_hit(self, devices: list[dict]):
+    @staticmethod
+    def _hit_uid(hit):
+        receiver, _, matched = hit
+        target = matched[0]
+        return make_device_uid(receiver.vid, receiver.pid, target.get("serial_number"), target["path"])[0]
+
+    def _select_receiver_hit(self, devices: list[dict], *, only_uid: str | None = None):
         """Return a query or confirmation target, plus a fallback for interface errors."""
         hits = self.transport.enumerate_whitelisted(self.registry.receiver_list(), devices=devices)
         if not hits:
             return None, None
         bindings = self.binding_store.load_all()
-        first_ready = first_confirmation = None
+        links = self.binding_store.load_links()
+        ready = []
+        first_ready = first_bound = first_confirmation = None
         for hit in hits:
             receiver, _, matched = hit
             codec = get_codec(receiver.protocol_family)
             if len(matched) != 1 or codec.protocol_status != "ready":
                 continue
-            target = matched[0]
-            uid, _ = make_device_uid(receiver.vid, receiver.pid, target.get("serial_number"), target["path"])
+            uid = self._hit_uid(hit)
+            if only_uid is not None and (uid != only_uid or receiver.link_role != "wireless_dongle"):
+                continue
             binding = bindings.get(uid)
             is_bound = (
                 binding is not None
@@ -127,25 +136,75 @@ class TargetQuery:
                 if first_confirmation is None:
                     first_confirmation = hit
                 continue
-            if is_bound:
-                if receiver.protocol_family == "holtek_nano8k" and receiver.link_role == "wireless_dongle":
-                    # The receiver can report sleep while its mouse is connected by USB.
-                    for wired_hit in hits:
-                        wired, _, wired_matches = wired_hit
-                        if (
-                            wired.protocol_family == receiver.protocol_family
-                            and wired.link_role == "wired_usb"
-                            and not wired.shared_pid_collision
-                            and wired.candidate_model_ids == (binding.selected_model_id,)
-                            and len(wired_matches) == 1
-                        ):
-                            return wired_hit, None
-                return hit, None
+            ready.append((uid, hit))
+            link = links.get(uid)
+            linked_wired = (
+                link is not None and uid == link.wired_uid and receiver.link_role == "wired_usb"
+                and link.wired_model_id in receiver.candidate_model_ids
+                and (binding is None or binding.selected_model_id == link.wired_model_id)
+            )
+            if (is_bound or linked_wired) and first_bound is None:
+                first_bound = (uid, hit)
             if first_ready is None:
-                first_ready = hit
-        return first_ready or first_confirmation, hits[0]
+                first_ready = (uid, hit)
+
+        chosen = first_bound or first_ready
+        if chosen is None:
+            return (None, None) if only_uid is not None else (first_confirmation, hits[0])
+        selected_uid, selected = chosen
+        if only_uid is not None or selected[0].link_role != "wireless_dongle":
+            return selected, hits[0]
+
+        link = links.get(selected_uid)
+        if link is not None and link.wireless_uid == selected_uid:
+            usb_hits = [
+                hit for uid, hit in ready
+                if uid == link.wired_uid and hit[0].link_role == "wired_usb"
+                and link.wired_model_id in hit[0].candidate_model_ids
+            ]
+            usb_binding = bindings.get(link.wired_uid)
+            wireless_binding = bindings.get(selected_uid)
+            if (
+                len(usb_hits) == 1
+                and (usb_binding is None or usb_binding.selected_model_id == link.wired_model_id)
+                and (wireless_binding is None or wireless_binding.selected_model_id == link.wireless_model_id)
+            ):
+                return usb_hits[0], None
+        elif first_bound is not None and selected[0].protocol_family == "holtek_nano8k":
+            # Retain the existing same-model Holtek preference for unlinked devices.
+            model_id = bindings[selected_uid].selected_model_id
+            for uid, wired_hit in ready:
+                wired = wired_hit[0]
+                if (
+                    uid not in links
+                    and wired.protocol_family == "holtek_nano8k"
+                    and wired.link_role == "wired_usb"
+                    and not wired.shared_pid_collision
+                    and wired.candidate_model_ids == (model_id,)
+                ):
+                    return wired_hit, None
+        return selected, hits[0]
 
     def __call__(self, query_id, mode, cancel):
+        event = self._query(query_id, mode, cancel)
+        if (
+            cancel.is_set() or event["link_mode"] != "wired_usb"
+            or event["outcome"] not in (
+                "device_changed", "receiver_absent", "open_error", "write_error", "read_error", "io_error", "timeout"
+            )
+        ):
+            return event
+        link = self.binding_store.load_links().get(event["device_uid"])
+        if link is None or event["device_uid"] != link.wired_uid or event["model_id"] != link.wired_model_id:
+            return event
+        wireless = self._query(query_id, mode, cancel, only_uid=link.wireless_uid)
+        if wireless["device_uid"] != link.wireless_uid and wireless["outcome"] != "cancelled":
+            return event
+        wireless["started_at"] = event["started_at"]
+        wireless["elapsed_ms"] = round(event["elapsed_ms"] + wireless["elapsed_ms"], 2)
+        return wireless
+
+    def _query(self, query_id, mode, cancel, *, only_uid: str | None = None):
         started = time.monotonic()
         event = dict(
             query_id=query_id,
@@ -196,7 +255,7 @@ class TargetQuery:
                 return event
 
             all_devices = self.transport.enumerate_all()
-            hit, interface_fallback = self._select_receiver_hit(all_devices)
+            hit, interface_fallback = self._select_receiver_hit(all_devices, only_uid=only_uid)
             if hit is None:
                 # Catalog IDs are absent from the query whitelist. Here we use
                 # only the enumeration snapshot, before resolving a HID path.

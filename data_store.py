@@ -11,8 +11,12 @@ from collections import deque
 from datetime import datetime, timedelta
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from build_info import APP_VERSION, SOURCE_VERSION_TAG
+
+if TYPE_CHECKING:
+    from protocols.types import DeviceLink
 
 APP_DIR = Path(
     os.environ.get("ATK_BATTERY_DATA_DIR")
@@ -191,6 +195,7 @@ def read_samples(
     *,
     device_uid: str | None = None,
     include_legacy_f1: bool = False,
+    device_link: DeviceLink | None = None,
 ):
     """Read-only merge across V0.1, V0.2, v1, and v2 CSVs without mutating any original file.
 
@@ -277,7 +282,11 @@ def read_samples(
                             row_link_mode = "wireless_dongle"
                             row_source_mode = "legacy_inferred"
 
-                        if device_uid is not None:
+                        if device_link is not None:
+                            expected_model = device_link.model_for(row_uid)
+                            if not is_v2_file or expected_model is None or row_model_id != expected_model:
+                                continue
+                        elif device_uid is not None:
                             if row_uid == device_uid:
                                 pass
                             elif include_legacy_f1 and source in ("V0.1", "V0.2", "V0.2.1") and is_legacy_f1:
@@ -304,6 +313,7 @@ def read_samples(
                                 source_line=line_no,
                                 device_id=raw_dev_id or row_uid,
                                 device_uid=row_uid,
+                                profile_uid=device_link.wired_uid if device_link is not None else None,
                                 vid_pid=row_vid_pid,
                                 model_id=row_model_id,
                                 protocol_family=row_proto,
