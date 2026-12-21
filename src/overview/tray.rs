@@ -153,29 +153,23 @@ impl Tray {
             self.register(hwnd, tooltip);
         }
     }
-    pub fn alert(&self, hwnd: HWND, message: &str) {
-        if self.mock_shell {
-            return;
-        }
+    pub fn alert(&self, hwnd: HWND, title: &str, message: &str) -> bool {
         if !self.is_present() {
-            return;
+            return false;
+        }
+        if self.mock_shell {
+            return true;
         }
         let mut info = self.info(hwnd, "");
         info.uFlags = NIF_INFO;
         info.dwInfoFlags = NIIF_WARNING | NIIF_RESPECT_QUIET_TIME;
-        for (to, from) in info
-            .szInfoTitle
-            .iter_mut()
-            .zip("ATK 鼠标低电量".encode_utf16())
-        {
+        for (to, from) in info.szInfoTitle.iter_mut().zip(title.encode_utf16()) {
             *to = from;
         }
         for (to, from) in info.szInfo.iter_mut().zip(message.encode_utf16()) {
             *to = from;
         }
-        unsafe {
-            Shell_NotifyIconW(NIM_MODIFY, &info);
-        }
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, &info) != 0 }
     }
     fn cursor() -> Option<(i32, i32)> {
         let mut p = POINT { x: 0, y: 0 };
@@ -412,7 +406,9 @@ mod tests {
         );
         let tray = Tray::new(true);
         let hwnd = ptr::null_mut();
+        assert!(!tray.alert(hwnd, "测试", "尚未注册"));
         assert!(tray.register(hwnd, "距今 1 秒"));
+        assert!(tray.alert(hwnd, "测试", "已注册"));
         tray.update(hwnd, "距今 2 秒");
         assert_eq!(tray.tooltip.borrow().as_str(), "距今 2 秒");
         tray.unregister(hwnd);

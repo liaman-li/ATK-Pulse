@@ -136,6 +136,7 @@ impl App {
         let now = Instant::now();
         match (message, code) {
             (MESSAGE, 506) => {
+                self.cancel_alert_timer(hwnd);
                 // A short maintenance wake may immediately return to standby.
                 // Do not latch a suspension on log delivery alone: a missing
                 // 507 must not permanently disable sampling or cancel a WM wake.
@@ -188,6 +189,7 @@ impl App {
             _ => return,
         }
         self.activity.borrow_mut().stop();
+        self.cancel_alert_timer(hwnd);
         let mut active = self.active.lock().unwrap();
         active.suspended = true;
         active.bump();

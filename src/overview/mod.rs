@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 mod activity;
+mod alerts;
 mod badge_art;
 mod badge_window;
 mod chart;
@@ -18,6 +19,7 @@ mod shell;
 mod status;
 mod taskbar_layout;
 mod tray;
+mod upgrade;
 mod view;
 
 use crate::{
@@ -134,11 +136,27 @@ fn mode() -> Result<Mode> {
         _ => return Err("无法识别启动参数。".into()),
     }
     let local = PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("找不到本机应用数据目录")?);
+    let (data, state_dir) = user_paths(&local);
     Ok(Mode::Live {
-        data: local.join("ATK_Battery_Monitor_v02"),
-        state_dir: Some(local.join("ATK_Pulse_Rust_Preview")),
+        data,
+        state_dir: Some(state_dir),
         minimized: !args.is_empty(),
     })
+}
+
+fn user_paths(local: &Path) -> (PathBuf, PathBuf) {
+    (
+        local.join("ATK_Battery_Monitor_v02"),
+        local.join("ATK_Pulse_Rust_Preview"),
+    )
+}
+
+fn user_records(data: &Path, root: &Path) -> Records {
+    Records::new(
+        data.to_owned(),
+        data.parent().map(|base| base.join("ATK_Battery_Monitor")),
+        Some(root.join("records")),
+    )
 }
 
 fn active_profile(catalog: &Catalog, state: &State) -> Option<Profile> {
@@ -224,7 +242,7 @@ struct App {
     data: Option<PathBuf>,
     startup: Cell<Option<bool>>,
     active: Arc<Mutex<Active>>,
-    warned: Cell<bool>,
+    alert: Cell<alerts::Alert>,
     history: RefCell<Vec<Point>>,
     demo: Option<[Observation; 4]>,
     demo_next: Cell<usize>,
@@ -248,18 +266,12 @@ impl App {
             }
             _ => (None, None, false),
         };
-        let records = data.as_ref().map(|path| {
-            let (legacy, dir) = match mode {
-                Mode::Live {
-                    state_dir: Some(root),
-                    ..
-                } => (
-                    path.parent().map(|base| base.join("ATK_Battery_Monitor")),
-                    Some(root.join("records")),
-                ),
-                _ => (None, None),
-            };
-            Records::new(path.clone(), legacy, dir)
+        let records = data.as_ref().map(|path| match mode {
+            Mode::Live {
+                state_dir: Some(root),
+                ..
+            } => user_records(path, root),
+            _ => Records::new(path.clone(), None, None),
         });
         let (configuration, catalog, loaded) = if let Some(data) = &data {
             let config = if let Some(store) = &store {
@@ -344,7 +356,7 @@ impl App {
                 suspended: false,
                 pending: None,
             })),
-            warned: Cell::new(false),
+            alert: Cell::default(),
         })
     }
     fn panel(&self) -> &settings_view::Panel {
@@ -370,6 +382,14 @@ impl App {
         self.panel()
             .set_badge(self.configuration.borrow().badge().enabled);
         self.sync_profiles();
+        if let Some(store) = &self.store {
+            match store.quiet_fullscreen() {
+                Ok(enabled) => self.panel().quiet_fullscreen.set(enabled),
+                Err(_) => self
+                    .panel()
+                    .status("全屏提醒设置读取失败，暂时启用免打扰。"),
+            }
+        }
     }
     fn persist(&self, hwnd: HWND, mut state: State) -> Result<()> {
         if let Some(store) = &self.store {
@@ -424,7 +444,7 @@ impl App {
             // Drop samples, cycle and alerts from the previous logical profile before polling.
             self.history.borrow_mut().clear();
             *self.snapshot.borrow_mut() = Snapshot::default();
-            self.warned.set(false);
+            self.reset_alert(hwnd);
             self.notice.set(Some("正在读取所选档案"));
             self.render(hwnd);
             if self.demo.is_none() {
@@ -559,6 +579,34 @@ impl App {
         use settings_view as controls;
         let mut state = self.configuration.borrow().clone();
         match id {
+            controls::QUIET_FULLSCREEN => {
+                let enabled = !self.panel().quiet_fullscreen.get();
+                if let Some(store) = &self.store {
+                    store.save_quiet(enabled)?;
+                }
+                self.panel().quiet_fullscreen.set(enabled);
+                self.panel().status(if enabled {
+                    "全屏时暂缓低电提醒已开启。"
+                } else {
+                    "全屏时暂缓低电提醒已关闭。"
+                });
+                if !enabled && self.alert.get().deferred() {
+                    self.cancel_alert_timer(hwnd);
+                    self.check_alert(hwnd, alerts::Trigger::Reading);
+                }
+            }
+            controls::TEST_NOTICE => {
+                let submitted = self.send_notice(
+                    hwnd,
+                    "ATK-Pulse 测试通知",
+                    "如果你能看到这条消息，低电提醒可以正常显示。",
+                );
+                self.panel().status(if submitted {
+                    "测试已提交给 Windows。未看到时请检查系统通知和勿扰设置。"
+                } else {
+                    "测试通知提交失败，请检查托盘图标后重试。"
+                });
+            }
             controls::APPLY => {
                 let previous = state.prefs;
                 state.prefs = self
@@ -569,7 +617,7 @@ impl App {
                     || previous.threshold != state.prefs.threshold;
                 self.persist(hwnd, state)?;
                 if alerts_changed {
-                    self.warned.set(false);
+                    self.reset_alert(hwnd);
                     self.sync_indicator(hwnd);
                 }
                 self.active.lock().unwrap().interval = self.configuration.borrow().prefs.interval;
@@ -935,14 +983,12 @@ impl App {
             if let Some(sample) = &observation.sample {
                 self.catalog.borrow_mut().record(sample);
             }
-            let prefs = self.configuration.borrow().prefs;
-            if alert_needed(&self.warned, prefs, &observation.snapshot)
-                && let Some(percent) = observation.snapshot.display_percent
-            {
-                self.low_battery_notice(hwnd, &tray::alert_message(&observation.snapshot, percent));
-            }
         }
+        let reading = matches!(&update, Update::Data(_));
         self.apply(update);
+        if reading {
+            self.check_alert(hwnd, alerts::Trigger::Reading);
+        }
     }
     fn apply(&self, update: Update) {
         match update {
@@ -1248,15 +1294,6 @@ impl App {
     fn has_indicator(&self) -> bool {
         self.tray.is_present() || self.badge.get().is_some_and(badge_window::Badge::visible)
     }
-    fn low_battery_notice(&self, hwnd: HWND, message: &str) {
-        self.alert_host.set(true);
-        self.reconcile_indicator(hwnd, None, self.badge_light.get());
-        self.tray.alert(hwnd, message);
-        if unsafe { SetTimer(hwnd, ALERT_HOST, 4000, None) } == 0 {
-            self.alert_host.set(false);
-            self.sync_indicator(hwnd);
-        }
-    }
     fn indicator_menu(&self, hwnd: HWND, on_badge: bool) {
         let enabled = self.configuration.borrow().badge().enabled;
         let badge = self.badge.get().filter(|badge| on_badge && badge.visible());
@@ -1461,6 +1498,8 @@ impl App {
             }
             tray::EXIT => self.begin_exit(hwnd),
             settings_view::APPLY
+            | settings_view::TEST_NOTICE
+            | settings_view::QUIET_FULLSCREEN
             | settings_view::AUTO
             | settings_view::SELECT_PROFILE
             | settings_view::LINK
@@ -1558,20 +1597,6 @@ impl App {
 fn trim_due(last: Option<std::time::Instant>, now: std::time::Instant) -> bool {
     last.is_none_or(|at| now.saturating_duration_since(at) >= std::time::Duration::from_secs(60))
 }
-fn alert_needed(warned: &Cell<bool>, prefs: Preferences, snapshot: &Snapshot) -> bool {
-    if snapshot.cached || snapshot.charge_held {
-        return false;
-    }
-    let Some(percent) = snapshot.display_percent else {
-        return false;
-    };
-    if !prefs.alerts || percent > prefs.threshold {
-        warned.set(false);
-        return false;
-    }
-    !warned.replace(true)
-}
-
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     if msg == WM_NCCREATE {
         // The boxed App belongs to run() and outlives this HWND.
@@ -1698,6 +1723,12 @@ fn dispatch_window(app: &App, hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             }
             0
         }
+        shell::ALERT_ALLOWED => {
+            if app.closing.get().is_none() {
+                app.check_alert(hwnd, alerts::Trigger::Allowed(w));
+            }
+            0
+        }
         shell::READY => {
             if let Some(shell) = app.shell.get() {
                 app.receive_taskbar(hwnd, shell);
@@ -1712,7 +1743,9 @@ fn dispatch_window(app: &App, hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             unsafe { DefWindowProcW(hwnd, msg, w, l) }
         }
         WM_INPUT_DEVICE_CHANGE if w == GIDC_REMOVAL as usize => {
-            app.activity.borrow_mut().removed(l as _);
+            if app.activity.borrow_mut().removed(l as _) {
+                app.schedule_device_refresh(true);
+            }
             0
         }
         WM_DEVICECHANGE => {
@@ -1813,6 +1846,7 @@ fn dispatch_window(app: &App, hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
                         app.sync_indicator(hwnd);
                     }
                 }
+                alerts::TIMER => app.check_alert(hwnd, alerts::Trigger::Timer),
                 ALERT_HOST => {
                     unsafe {
                         KillTimer(hwnd, ALERT_HOST);
@@ -2328,6 +2362,24 @@ fn settings_smoke(app: &App, hwnd: HWND, path: &Path) -> Result<()> {
             return Err("Settings badge did not toggle and persist".into());
         }
     }
+    let original = fs::read(path.with_extension("fixture").join("preview/settings.json"))?;
+    for expected in [false, true] {
+        view::test_click(view, hwnd, 1021, 200);
+        if store.quiet_fullscreen()? != expected || app.panel().quiet_fullscreen.get() != expected {
+            return Err("Full-screen preference did not persist".into());
+        }
+    }
+    if original != fs::read(path.with_extension("fixture").join("preview/settings.json"))? {
+        return Err("Full-screen preference modified 0.9.0 settings".into());
+    }
+    // Verify the actual button without sending desktop notifications from CI.
+    {
+        let initial = app.alert.get();
+        view::test_click(view, hwnd, 413, 235);
+        if !app.panel().message.borrow().contains("测试已提交") || app.alert.get() != initial {
+            return Err("Test notification changed the low battery episode".into());
+        }
+    }
     let before = app.panel().edited().ok_or("Preferences missing")?.alerts;
     view::test_click(view, hwnd, 495, 235);
     if app.panel().edited().ok_or("Preferences missing")?.alerts == before {
@@ -2500,10 +2552,13 @@ fn badge_smoke(app: &App, hwnd: HWND, path: &Path) -> Result<()> {
 }
 
 pub fn run() -> Result<()> {
-    if let [flag, path] = env::args_os().skip(1).collect::<Vec<_>>().as_slice()
-        && flag == "--smoke-data"
-    {
-        return crate::export::smoke(Path::new(path));
+    if let [flag, path] = env::args_os().skip(1).collect::<Vec<_>>().as_slice() {
+        if flag == "--smoke-data" {
+            return crate::export::smoke(Path::new(path));
+        }
+        if flag == "--smoke-upgrade" {
+            return upgrade::check(Path::new(path));
+        }
     }
     let mode = mode()?;
     let (out, updates) = mpsc::channel();
@@ -2667,6 +2722,7 @@ pub fn show_error(error: &str) {
     if !env::args_os().any(|arg| {
         arg == "--smoke"
             || arg == "--smoke-data"
+            || arg == "--smoke-upgrade"
             || arg == "--smoke-history"
             || arg == "--smoke-settings"
             || arg == "--smoke-badge"
@@ -2916,35 +2972,5 @@ mod tests {
         app.accept_worker(null_mut(), 1, Update::ManualDone(17));
         assert_eq!(app.manual.get(), None);
         assert_eq!(&*app.history_warnings.borrow(), &["bad row"]);
-    }
-    #[test]
-    fn alert_is_fresh_and_latched_until_the_battery_recovers() {
-        let warned = Cell::new(false);
-        let prefs = Preferences::default();
-        let mut sample = Snapshot {
-            display_percent: Some(prefs.threshold),
-            cached: true,
-            ..Snapshot::default()
-        };
-        assert!(!alert_needed(&warned, prefs, &sample));
-        sample.cached = false;
-        sample.charge_held = true;
-        assert!(!alert_needed(&warned, prefs, &sample));
-        sample.charge_held = false;
-        assert!(alert_needed(&warned, prefs, &sample));
-        assert!(!alert_needed(&warned, prefs, &sample));
-        sample.display_percent = Some(prefs.threshold + 1);
-        assert!(!alert_needed(&warned, prefs, &sample));
-        sample.display_percent = Some(prefs.threshold);
-        assert!(alert_needed(&warned, prefs, &sample));
-        assert!(!alert_needed(
-            &warned,
-            Preferences {
-                alerts: false,
-                ..prefs
-            },
-            &sample
-        ));
-        assert!(!warned.get());
     }
 }

@@ -1260,7 +1260,7 @@ mod tests {
     }
     #[test]
     fn home_low_state_matches_the_configured_alert_threshold() {
-        use crate::overview::{Preferences, alert_needed};
+        use crate::overview::{Preferences, alerts::Alert};
         for threshold in [10, 20, 30] {
             let prefs = Preferences {
                 threshold,
@@ -1277,7 +1277,10 @@ mod tests {
                     ..Snapshot::default()
                 };
                 assert_eq!(reading_state(&s, threshold), state);
-                assert_eq!(alert_needed(&Cell::new(false), prefs, &s), state == "低电");
+                assert_eq!(
+                    Alert::default().ready(prefs, &s, std::time::Instant::now()),
+                    state == "低电"
+                );
             }
         }
         let mut s = Snapshot {

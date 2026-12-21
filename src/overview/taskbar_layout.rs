@@ -316,6 +316,29 @@ pub(super) fn notification_state() -> Option<i32> {
     (unsafe { SHQueryUserNotificationState(&mut state) } == 0).then_some(state)
 }
 
+// A game may be on a different monitor from the taskbar.
+pub(super) fn defer_alert() -> bool {
+    let state = notification_state();
+    if matches!(
+        state,
+        Some(QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE)
+    ) {
+        return true;
+    }
+    let foreground = unsafe { GetForegroundWindow() };
+    if foreground.is_null() {
+        return false;
+    }
+    let monitor = unsafe { MonitorFromWindow(foreground, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    !monitor.is_null()
+        && unsafe { GetMonitorInfoW(monitor, &mut info) } != 0
+        && foreground_is_fullscreen(null_mut(), monitor, &info.rcMonitor, state)
+}
+
 pub(super) fn probe(badge: HWND) -> Option<Layout> {
     inspect(badge, &mut ProbeTimes::default(), notification_state)
 }
