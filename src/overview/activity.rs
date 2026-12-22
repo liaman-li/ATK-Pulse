@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! One-shot Raw Input notification for the receiver that stopped replying.
-use std::{mem::size_of, ptr::null_mut};
+use std::{mem::size_of, ptr::null_mut, sync::mpsc::Sender};
 use windows_sys::Win32::{
     Devices::{DeviceAndDriverInstallation::*, Properties::*},
     Foundation::{HANDLE, HWND},
@@ -104,17 +104,28 @@ fn register(hwnd: HWND, flags: u32) -> bool {
     unsafe { RegisterRawInputDevices(&device, 1, size_of::<RAWINPUTDEVICE>() as u32) != 0 }
 }
 
+// Only a successful Raw Input registration may acknowledge a long sleep.
+// A stale generation or failed registration drops the sender without a reply.
+pub(super) struct Request {
+    pub handles: Vec<usize>,
+    pub ready: Option<Sender<()>>,
+}
+
 #[derive(Default)]
 pub(super) struct Watch {
     ticket: u64,
     handles: Vec<usize>,
 }
 impl Watch {
-    pub fn arm(&mut self, hwnd: HWND, ticket: u64, handles: Vec<usize>) {
+    pub fn arm(&mut self, hwnd: HWND, ticket: u64, request: Request) {
         self.stop();
+        let Request { handles, ready } = request;
         if !handles.is_empty() && register(hwnd, RIDEV_INPUTSINK | RIDEV_DEVNOTIFY) {
             self.ticket = ticket;
             self.handles = handles;
+            if let Some(ready) = ready {
+                let _ = ready.send(());
+            }
         }
     }
     pub fn stop(&mut self) {
@@ -123,10 +134,12 @@ impl Watch {
             register(null_mut(), RIDEV_REMOVE);
         }
     }
-    pub fn removed(&mut self, handle: HANDLE) {
-        if self.handles.contains(&(handle as usize)) {
-            self.stop();
+    pub fn removed(&mut self, handle: HANDLE) -> bool {
+        if !self.handles.contains(&(handle as usize)) {
+            return false;
         }
+        self.stop();
+        true
     }
     fn matches(&self, header: &RAWINPUTHEADER) -> bool {
         header.dwType == RIM_TYPEMOUSE && self.handles.contains(&(header.hDevice as usize))
@@ -160,6 +173,25 @@ impl Watch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_mouse_cannot_confirm_a_long_sleep_watch() {
+        let mut watch = Watch::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        watch.arm(
+            null_mut(),
+            1,
+            Request {
+                handles: vec![],
+                ready: Some(tx),
+            },
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ));
+    }
+
     #[test]
     fn only_the_selected_mouse_can_wake() {
         let mut watch = Watch {
@@ -171,6 +203,7 @@ mod tests {
             dwType: RIM_TYPEMOUSE,
             ..Default::default()
         };
+        assert!(!watch.removed(header.hDevice));
         assert!(!watch.matches(&header));
         header.hDevice = 15 as HANDLE;
         assert!(watch.matches(&header));

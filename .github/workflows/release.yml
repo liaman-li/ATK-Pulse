@@ -37,6 +37,13 @@ jobs:
           $result = ./scripts/build-portable.ps1 @options
           "zip_name=$($result.zip_name)" >> $env:GITHUB_OUTPUT
           "version_label=V$($result.version)" >> $env:GITHUB_OUTPUT
+      - name: Upload upgrade verification
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: upgrade-verification-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/reports/upgrade/upgrade.json
+          retention-days: 7
       - name: Upload verified release assets
         id: assets
         uses: actions/upload-artifact@v7

@@ -13,11 +13,14 @@ use std::{
 use windows_sys::Win32::{Foundation::HWND, UI::WindowsAndMessaging::*};
 
 pub(super) const READY: u32 = WM_APP + 19;
+pub(super) const ALERT_ALLOWED: u32 = WM_APP + 21;
 pub(super) const SETTLE: usize = 9;
 const QUIET: Duration = Duration::from_millis(250);
 const RESUME_GRACE: Duration = Duration::from_secs(6);
 
 enum Job {
+    CheckAlert(usize),
+    AlertFailed(usize),
     Probe {
         generation: u64,
         theme: bool,
@@ -37,6 +40,7 @@ pub(super) struct Shell {
     rx: Option<Receiver<ResultFrame>>,
     generation: Cell<u64>,
     pending: Cell<bool>,
+    alert_ticket: Cell<usize>,
     theme: Cell<bool>,
     due: Cell<Option<Instant>>,
     first: Cell<Option<Instant>>,
@@ -55,6 +59,19 @@ impl Shell {
             let mut notification = None;
             while let Ok(job) = jobs.recv() {
                 let event = match job {
+                    Job::CheckAlert(ticket) => {
+                        if !taskbar_layout::defer_alert() {
+                            unsafe { PostMessageW(window as HWND, ALERT_ALLOWED, ticket, 0); }
+                        }
+                        continue;
+                    }
+                    Job::AlertFailed(count) => {
+                        if let Some(store) = &records {
+                            let _ = store.log(Local::now().fixed_offset(),
+                                &format!("低电提醒提交失败，第 {count} 次"));
+                        }
+                        continue;
+                    }
                     Job::Probe { generation, theme, defer_until } => {
                         let mut times = taskbar_layout::ProbeTimes::default();
                         let started = Instant::now();
@@ -100,6 +117,24 @@ impl Shell {
             debug,
             ..Self::default()
         })
+    }
+    pub fn check_alert(&self) -> Option<usize> {
+        if self
+            .defer_until
+            .get()
+            .is_some_and(|until| Instant::now() < until)
+        {
+            return None;
+        }
+        let ticket = self.alert_ticket.get().wrapping_add(1);
+        self.tx.as_ref()?.try_send(Job::CheckAlert(ticket)).ok()?;
+        self.alert_ticket.set(ticket);
+        Some(ticket)
+    }
+    pub fn alert_failed(&self, attempts: usize) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.try_send(Job::AlertFailed(attempts));
+        }
     }
     pub fn trace_stage(&self, stage: &'static str, elapsed: Duration) {
         if elapsed >= Duration::from_millis(50)
@@ -226,6 +261,23 @@ fn notification_during_resume(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alert_checks_are_nonblocking_and_pause_during_resume() {
+        let (tx, jobs) = mpsc::sync_channel(1);
+        let shell = Shell {
+            tx: Some(tx),
+            ..Default::default()
+        };
+        let first = shell.check_alert().unwrap();
+        assert_eq!(shell.check_alert(), None);
+        assert!(matches!(jobs.try_recv(), Ok(Job::CheckAlert(n)) if n == first));
+        shell.resuming(Instant::now());
+        assert_eq!(shell.check_alert(), None);
+        assert!(jobs.try_recv().is_err());
+        shell.defer_until.set(None);
+        assert_ne!(first, shell.check_alert().unwrap());
+    }
 
     #[test]
     fn resume_only_delays_notification_query_and_rejects_old_layout() {

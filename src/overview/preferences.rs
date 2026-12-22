@@ -33,6 +33,7 @@ pub(super) const MIN_THRESHOLD: i32 = 5;
 pub(super) const MAX_THRESHOLD: i32 = 50;
 
 const SETTINGS: &str = "settings.json";
+const QUIET_FULLSCREEN: &str = "quiet_fullscreen.json";
 const LEGACY_F1: &str = "legacy_f1.json";
 const LEGACY_QT_KEY: &str = "Software\\PersonalTools\\ATKBatteryMonitorV02";
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -236,6 +237,32 @@ impl Store {
             state.picture = legacy_picture(legacy_pref("card_custom_image").as_deref());
         }
         Ok(state)
+    }
+
+    // 0.9.0 rejects unknown settings fields. This option must survive a rollback.
+    pub fn quiet_fullscreen(&self) -> Result<bool> {
+        let Some(_dir) = self.open_dir()? else {
+            return Ok(true);
+        };
+        self.read_quiet()
+    }
+
+    fn read_quiet(&self) -> Result<bool> {
+        match self.read_bytes(QUIET_FULLSCREEN)? {
+            Some(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            None => Ok(true),
+        }
+    }
+
+    pub fn save_quiet(&self, enabled: bool) -> Result<()> {
+        if self.open_dir()?.is_none() {
+            fs::create_dir_all(&self.dir)?;
+        }
+        let _dir = self
+            .open_dir()?
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        self.read_quiet()?;
+        self.replace_json(QUIET_FULLSCREEN, &enabled)
     }
 
     pub fn save(&self, state: &State) -> Result<()> {
@@ -580,6 +607,7 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_file(self.0.join(SETTINGS));
             let _ = fs::remove_file(self.0.join(LEGACY_F1));
+            let _ = fs::remove_file(self.0.join(QUIET_FULLSCREEN));
             let _ = fs::remove_file(self.0.join("device_links.json"));
             let _ = fs::remove_file(self.0.join("device_bindings.json"));
             let _ = fs::remove_file(self.0.join("battery_history.csv"));
@@ -588,6 +616,25 @@ mod tests {
             let _ = fs::remove_dir(self.0.join("preview"));
             let _ = fs::remove_dir(&self.0);
         }
+    }
+
+    #[test]
+    fn quiet_preference_does_not_modify_v090_settings_even_when_damaged() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let store = Store::new(fixture.0.clone());
+        let original = br#"{"prefs":{"interval":120,"alerts":false,"threshold":17}}"#;
+        fs::write(fixture.0.join(SETTINGS), original)?;
+        assert!(store.quiet_fullscreen()?);
+        store.save_quiet(false)?;
+        assert!(!store.quiet_fullscreen()?);
+        let option = fixture.0.join(QUIET_FULLSCREEN);
+        fs::write(&option, b"invalid")?;
+        assert!(store.quiet_fullscreen().is_err());
+        assert!(store.save_quiet(true).is_err());
+        assert_eq!(fs::read(option)?, b"invalid");
+        assert_eq!(store.load(&fixture.0, false)?.prefs.threshold, 17);
+        assert_eq!(fs::read(fixture.0.join(SETTINGS))?, original);
+        Ok(())
     }
 
     #[test]

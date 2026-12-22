@@ -7,7 +7,7 @@ const RED: u32 = 0xffde664d;
 const PANEL: u32 = 0xfff5f3f8;
 const WHITE: u32 = 0xffffffff;
 
-fn controls(view: &View) -> [Button; 17] {
+fn controls(view: &View) -> [Button; 19] {
     let panel = &view.settings;
     let linked = panel.can_unlink.get();
     [
@@ -25,12 +25,14 @@ fn controls(view: &View) -> [Button; 17] {
         (ui::OFFSET_UP, [417, 184, 20, 13], ""),
         (ui::OFFSET_DOWN, [417, 197, 20, 14], ""),
         (tray::RESET_BADGE, [443, 184, 72, 27], "恢复默认"),
+        (ui::TEST_NOTICE, [380, 222, 78, 27], "测试通知"),
         (ui::ALERT_TOGGLE, [476, 225, 38, 20], ""),
         (ui::THRESHOLD_PICK, [423, 258, 72, 30], ""),
         (ui::THRESHOLD_UP, [495, 258, 20, 15], ""),
         (ui::THRESHOLD_DOWN, [495, 273, 20, 15], ""),
         (ui::INTERVAL_PICK, [925, 111, 116, 28], ""),
         (ui::STARTUP_TOGGLE, [1002, 152, 38, 20], ""),
+        (ui::QUIET_FULLSCREEN, [1002, 190, 38, 20], ""),
         (ui::BIND, [39, 482, 72, 27], "重选型号"),
         (ui::PICTURE, [117, 482, 84, 27], "自定义图片"),
         (ui::CLEAR_PICTURE, [207, 482, 84, 27], "纯数据圆环"),
@@ -88,7 +90,7 @@ pub(super) fn paint(c: &Canvas, view: &View) -> Result<()> {
     let [interval, threshold, profile] = panel.selected_labels();
     for (x, y, h, title) in [
         (20, 68, 310, "显示与任务栏"),
-        (546, 68, 310, "采样与自启"),
+        (546, 68, 310, "采样与通知"),
         (20, 390, 175, "设备档案与维护"),
         (546, 390, 175, "开源与声明"),
     ] {
@@ -104,6 +106,7 @@ pub(super) fn paint(c: &Canvas, view: &View) -> Result<()> {
         (39, 312, "界面视觉主题"),
         (565, 125, "后台自动采样间隔"),
         (565, 162, "登录 Windows 时自动启动"),
+        (565, 200, "全屏游戏或演示时暂缓低电提醒"),
     ] {
         c.text(label, [x, y - 12, 275, 24], 12, 400, SUB, false)?;
     }
@@ -130,18 +133,32 @@ pub(super) fn paint(c: &Canvas, view: &View) -> Result<()> {
         (
             39,
             342,
-            "右键贴片可解锁水平拖动或恢复默认，位置越界自动钳制在任务栏内；自适应深浅任务栏与全屏隐",
-        ),
-        (39, 357, "藏。"),
-        (
-            565,
-            192,
-            "无响应按 15s -> 60s -> 5min 退避；接收器缺席每 30 秒枚举。",
+            "右键贴片可解锁拖动或恢复默认。全屏时自动隐藏贴片。",
         ),
         (
+            39,
+            357,
+            "低电提醒发出后，电量回升至阈值以上 5 个百分点才会重新启用。",
+        ),
+        (
             565,
-            216,
-            "关闭主窗口自动最小化至托盘；右键托盘图标可安全关闭。",
+            241,
+            "无线无响应时，依次等待 15 秒、60 秒和 5 分钟再试。",
+        ),
+        (
+            565,
+            260,
+            "持续约半小时且能监听鼠标活动时，改为每 15 分钟重试。",
+        ),
+        (
+            565,
+            279,
+            "移动鼠标可提前查询。接收器断开时每 30 秒检查一次。",
+        ),
+        (
+            565,
+            298,
+            "关闭主窗口后仍会采样。右键任务栏贴片或托盘图标可退出。",
         ),
         (
             39,
@@ -167,7 +184,7 @@ pub(super) fn paint(c: &Canvas, view: &View) -> Result<()> {
     )?;
     c.text(
         &panel.message.borrow(),
-        [565, 233, 476, 24],
+        [565, 325, 476, 24],
         11,
         400,
         VIOLET,
@@ -205,10 +222,11 @@ pub(super) fn paint(c: &Canvas, view: &View) -> Result<()> {
         let color = if on { INK } else { MUTED };
         let [x, y, w, h] = b;
         match id {
-            ui::TASKBAR_BADGE | ui::ALERT_TOGGLE | ui::STARTUP_TOGGLE => {
+            ui::TASKBAR_BADGE | ui::ALERT_TOGGLE | ui::STARTUP_TOGGLE | ui::QUIET_FULLSCREEN => {
                 let checked = match id {
                     ui::TASKBAR_BADGE => panel.badge_checked(),
                     ui::ALERT_TOGGLE => panel.edited().is_some_and(|prefs| prefs.alerts),
+                    ui::QUIET_FULLSCREEN => panel.quiet_fullscreen.get(),
                     _ => panel.startup_edited(),
                 };
                 c.panel(

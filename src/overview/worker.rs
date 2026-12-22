@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use super::{UPDATE, device_changes::DeviceChanges};
+use super::{UPDATE, activity, device_changes::DeviceChanges};
 use crate::{
     live::observe::{DeviceDetail, Discovery, LiveSample, Observation, Observer, Profile},
     storage::{Capture, Record, SAMPLES, Store},
@@ -12,7 +12,7 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
-        mpsc::{Receiver, RecvTimeoutError, Sender},
+        mpsc::{Receiver, RecvTimeoutError, Sender, channel},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -80,7 +80,7 @@ fn timer_after(outcome: &str) -> &'static str {
 
 pub(super) enum Update {
     ManualDone(u64),
-    Watch(u64, Vec<usize>),
+    Watch(u64, activity::Request),
     Discovery(Discovery),
     History(Vec<crate::trend::Point>, Vec<String>),
     Data(Observation),
@@ -94,14 +94,37 @@ fn activity_retry(reason: Option<Wake>, armed: Option<u64>) -> bool {
     matches!(reason, Some(Wake::Activity(id)) if Some(id) == armed)
 }
 
+const RETRY: Duration = Duration::from_secs(300);
+
 fn delay(interval: u32, outcome: &str, failures: u32) -> Duration {
     Duration::from_secs(match outcome {
         "success" => u64::from(interval),
         "receiver_absent" => 30,
         _ if failures == 1 => 15,
         _ if failures == 2 => 60,
-        _ => 300,
+        _ => RETRY.as_secs(),
     })
+}
+
+fn idle_delay(
+    normal: Duration,
+    pending: Option<Duration>,
+    ready: Option<Receiver<()>>,
+) -> Duration {
+    if let Some(remaining) = pending {
+        // A failed activity query consumed the one-shot watch. Keep the
+        // previous deadline if earlier, but never leave a long unarmed gap.
+        return remaining.min(RETRY);
+    }
+    // Never wait indefinitely for a busy or closing UI. A late registration
+    // still handles movement, but it cannot postpone this retry.
+    if normal == RETRY
+        && ready.is_some_and(|rx| rx.recv_timeout(Duration::from_millis(100)).is_ok())
+    {
+        Duration::from_secs(900)
+    } else {
+        normal
+    }
 }
 
 // Keep the full outage for the recovery marker and CSV. Only failed reads
@@ -111,9 +134,19 @@ struct Failures {
     total: u32,
     online: u32,
     absent: bool,
+    idle_since: Option<Instant>,
 }
 
 impl Failures {
+    // Count actual elapsed time, not queries. Explicit wakes start a fresh
+    // window even if the first reading afterwards times out again.
+    fn long_idle(&mut self, now: Instant, idle: bool, reason: Option<Wake>) -> bool {
+        if !idle || !matches!(reason, None | Some(Wake::Interval)) {
+            self.idle_since = None;
+        }
+        idle && now.duration_since(*self.idle_since.get_or_insert(now)) >= Duration::from_secs(1800)
+    }
+
     fn record(&mut self, outcome: &str, keep_deadline: bool) -> bool {
         let returned = self.absent
             && !matches!(
@@ -313,6 +346,7 @@ pub(super) fn spawn(
                 let tell = |update| send(update, false);
                 let finish = |update| send(update, true);
                 if settings.suspended {
+                    streak.idle_since = None;
                     next_due = Instant::now() + Duration::from_secs(300);
                     continue;
                 }
@@ -423,6 +457,7 @@ pub(super) fn spawn(
                     continue;
                 }
                 if observation.snapshot.status == "prefer_wired" {
+                    streak.idle_since = None;
                     let event = observation.discovery.take().map(Update::Discovery)
                         .unwrap_or(Update::Notice("请重新检测有线设备。"));
                     if !finish(event) {
@@ -487,10 +522,31 @@ pub(super) fn spawn(
                     devices.observed_return(stopwatch);
                 }
                 let next_failures = streak.total;
-                if !keep_deadline {
-                    next_due = now + delay(settings.interval, outcome, streak.online);
+                let long_idle = streak.long_idle(now, sleeping && first_id.is_none(), reason);
+                let mut confirmation = None;
+                if let Some(path) = observation.sleep_path.take()
+                    && !activity && !cancel.load(Ordering::Acquire)
+                {
+                    let handles = activity::sources(&path);
+                    if !handles.is_empty() { armed = Some(counter); }
+                    if debug {
+                        let _ = store.log(Local::now().fixed_offset(),
+                            &format!("DEBUG wireless_idle mouse_interfaces={}", handles.len()));
+                    }
+                    let mut request = activity::Request { handles, ready: None };
+                    if long_idle && armed.is_some() {
+                        let (tx, rx) = channel();
+                        request.ready = Some(tx);
+                        confirmation = Some(rx);
+                    }
+                    if !tell(Update::Watch(counter, request)) { break; }
                 }
-                let next_delay = next_due.saturating_duration_since(now);
+                let next_delay = idle_delay(
+                    delay(settings.interval, outcome, streak.online),
+                    keep_deadline.then(|| next_due.saturating_duration_since(now)),
+                    confirmation,
+                );
+                next_due = now + next_delay;
                 timer = timer_after(outcome);
                 let mut event = json!({
                     "query_id":query_id,"request_id":if manual {Some(request_id)} else {None},
@@ -532,17 +588,6 @@ pub(super) fn spawn(
                 {
                     break;
                 }
-                if let Some(path) = observation.sleep_path.take()
-                    && !activity && !cancel.load(Ordering::Acquire)
-                {
-                    let handles = super::activity::sources(&path);
-                    if !handles.is_empty() { armed = Some(counter); }
-                    if debug {
-                        let _ = store.log(Local::now().fixed_offset(),
-                            &format!("DEBUG wireless_idle mouse_interfaces={}", handles.len()));
-                    }
-                    if !tell(Update::Watch(counter, handles)) { break; }
-                }
                 if !finish(Update::Data(observation)) {
                     break;
                 }
@@ -582,6 +627,74 @@ mod tests {
         assert!(!activity_retry(reason, None));
         assert!(Wake::Manual(1) > Wake::Activity(8));
         assert!(Wake::Resume > Wake::Activity(8));
+    }
+
+    #[test]
+    fn observed_idle_only_extends_the_ninth_scheduled_retry_and_later() {
+        let mut state = Failures::default();
+        let mut now = Instant::now();
+        for (i, seconds) in [15, 60, 300, 300, 300, 300, 300, 300, 900, 900]
+            .into_iter()
+            .enumerate()
+        {
+            state.record("timeout", false);
+            let eligible = state.long_idle(now, true, None);
+            assert_eq!(eligible, i >= 8);
+            let ready = eligible.then(|| {
+                let (tx, rx) = channel();
+                tx.send(()).unwrap();
+                rx
+            });
+            let retry = idle_delay(delay(300, "timeout", state.online), None, ready);
+            assert_eq!(retry.as_secs(), seconds);
+            now += retry;
+        }
+        assert_eq!(state.total, 10);
+        state.record("success", false);
+        assert!(!state.long_idle(now, true, None));
+    }
+
+    #[test]
+    fn long_idle_requires_elapsed_time_and_restarts_after_interruptions() {
+        let start = Instant::now();
+        let threshold = start + Duration::from_secs(1800);
+        for reason in [
+            Wake::Activity(5),
+            Wake::Hotplug,
+            Wake::Device,
+            Wake::Manual(1),
+            Wake::Profile,
+            Wake::Resume,
+        ] {
+            let mut state = Failures::default();
+            for _ in 0..20 {
+                assert!(!state.long_idle(start, true, None));
+            }
+            assert!(!state.long_idle(threshold - Duration::from_secs(1), true, None));
+            assert!(state.long_idle(threshold, true, None));
+            assert!(!state.long_idle(threshold, true, Some(reason)));
+            assert!(!state.long_idle(threshold + RETRY, true, None));
+        }
+        let mut state = Failures::default();
+        assert!(!state.long_idle(start, true, None));
+        // An absent receiver, a wired fallback or a non-idle error breaks the run.
+        assert!(!state.long_idle(threshold, false, None));
+        assert!(!state.long_idle(threshold + RETRY, true, None));
+    }
+
+    #[test]
+    fn unconfirmed_or_consumed_watches_never_extend_the_retry() {
+        assert_eq!(idle_delay(RETRY, None, None), RETRY);
+        let (tx, rx) = channel();
+        drop(tx);
+        assert_eq!(idle_delay(RETRY, None, Some(rx)), RETRY);
+        let (late, rx) = channel();
+        assert_eq!(idle_delay(RETRY, None, Some(rx)), RETRY);
+        assert!(late.send(()).is_err());
+        for left in [5, 42, 230, 300, 899] {
+            let pending = Duration::from_secs(left);
+            assert_eq!(idle_delay(RETRY, Some(pending), None), pending.min(RETRY));
+        }
     }
 
     #[test]

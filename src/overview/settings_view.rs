@@ -40,6 +40,8 @@ pub(super) const OFFSET_UP: usize = 266;
 pub(super) const OFFSET_DOWN: usize = 267;
 pub(super) const CLEAR_PICTURE: usize = 268;
 pub(super) const PICK_LINK: usize = 269;
+pub(super) const TEST_NOTICE: usize = 270;
+pub(super) const QUIET_FULLSCREEN: usize = 271;
 
 const INTERVAL: usize = 0;
 const THRESHOLD: usize = 1;
@@ -60,6 +62,7 @@ pub(super) struct Panel {
     pub controls: [HWND; COUNT],
     choices: RefCell<Choices>,
     alerts: Cell<bool>,
+    pub quiet_fullscreen: Cell<bool>,
     startup: Cell<Option<bool>>,
     badge: Cell<bool>,
     pub offset: Cell<Option<i32>>,
@@ -126,6 +129,7 @@ impl Panel {
             controls,
             choices: RefCell::new(Choices::default()),
             alerts: Cell::default(),
+            quiet_fullscreen: Cell::new(true),
             startup: Cell::default(),
             badge: Cell::default(),
             offset: Cell::default(),

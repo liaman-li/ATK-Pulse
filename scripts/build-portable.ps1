@@ -5,6 +5,7 @@ param(
     [Parameter(Mandatory)]
     [string]$OutputDirectory,
     [string]$ReportDirectory,
+    [string]$BaselineZip,
     [ValidateSet('x86_64-pc-windows-msvc', 'x86_64-pc-windows-gnu')]
     [string]$Target = 'x86_64-pc-windows-gnu',
     [switch]$Offline,
@@ -56,6 +57,12 @@ try {
 
     [IO.Directory]::CreateDirectory($output) | Out-Null
     if ($MockTray -and ($ReleaseTag -or $env:GITHUB_ACTIONS)) { throw 'Mock tray is for local previews only.' }
+    if (!$BaselineZip) {
+        if ($Offline) { throw 'Offline verification requires -BaselineZip with the official V0.9.0 ZIP.' }
+        $BaselineZip = Join-Path $staging 'ATK-Pulse-V0.9.0-win64.zip'
+        $uri = 'https://github.com/liaman-li/ATK-Pulse/releases/download/v0.9.0/ATK-Pulse-V0.9.0-win64.zip'
+        Invoke-WebRequest -Uri $uri -OutFile $BaselineZip -MaximumRetryCount 2 -TimeoutSec 90
+    }
     $zipName = "ATK-Pulse-V$version-win64.zip"
     if ($MockTray) { $zipName = "ATK-Pulse-V$version-local-preview.zip" }
     $zipOutput = Join-Path $output $zipName
@@ -163,6 +170,16 @@ END
         if ($smoke.cases.option -cnotcontains $flag) { throw "Missing required smoke case $flag." }
     }
     $digest = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+    # Block every package (including a tag build) until the same ZIP has upgraded V0.9.0.
+    $upgradeDir = Join-Path $reportPath 'upgrade'
+    & (Join-Path $PSScriptRoot 'test-upgrade.ps1') -BaselineZip $BaselineZip -NewZip $zip -ReportDirectory $upgradeDir -MockTray:$MockTray
+    $upgrade = Get-Content -LiteralPath (Join-Path $upgradeDir 'upgrade.json') -Raw | ConvertFrom-Json
+    if ($upgrade.successful -isnot [bool] -or !$upgrade.successful -or
+        $upgrade.hardware_access -isnot [bool] -or $upgrade.hardware_access -or
+        $upgrade.mock_tray -isnot [bool] -or $upgrade.mock_tray -ne [bool]$MockTray -or
+        $upgrade.new_version -cne $version -or $upgrade.new_sha256 -cne $digest) {
+        throw 'The upgrade report does not match this package.'
+    }
     [IO.File]::Copy($zip, $zipOutput, $false)
     $createdSha = $false
     try {
